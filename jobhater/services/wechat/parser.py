@@ -197,6 +197,15 @@ def _row_message(row, *, talker, talker_name, is_room, self_wxid,
     )
 
 
+def _msg_tables(con) -> list[str]:
+    """库内全部 Msg_<md5> 消息表（长度 = 前缀 4 + md5 32）。"""
+    return [
+        r[0]
+        for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        if r[0].startswith("Msg_") and len(r[0]) == 4 + 32
+    ]
+
+
 def iter_messages(
     message_dbs: list[Path],
     contacts: dict[str, dict],
@@ -221,12 +230,7 @@ def iter_messages(
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         try:
             name2id = _name2id_map(con)
-            tables = [
-                r[0]
-                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
-                if r[0].startswith("Msg_") and len(r[0]) == 4 + 32
-            ]
-            for table in tables:
+            for table in _msg_tables(con):
                 talker = md5_to_talker.get(table[4:])
                 if talker is None:
                     continue

@@ -43,14 +43,18 @@ def _label(field: str, text: str) -> str | None:
     return None
 
 
+def _fallback_title(text: str, draft: dict, notes: list) -> None:
+    """标题兜底：首行短文本（≤28字、无句号）视作标题候选，标注不确定。"""
+    if "title" in draft:
+        return
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if first and len(first) <= 28 and "。" not in first and not first.endswith("，"):
+        draft["title"] = first
+        notes.append("title：取首行（无标签，需人工确认）")
+
+
 def _fallback_core(text: str, draft: dict, notes: list) -> None:
-    """标题/城市/薪资三字段的无标签兜底（都标注需人工确认）。"""
-    # 标题兜底：首行短文本（≤28字、无句号）视作标题候选，标注不确定
-    if "title" not in draft:
-        first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-        if first and len(first) <= 28 and "。" not in first and not first.endswith("，"):
-            draft["title"] = first
-            notes.append("title：取首行（无标签，需人工确认）")
+    """城市/薪资两字段的无标签兜底（都标注需人工确认）。"""
     # 公司兜底：行内「XX（公司/集团/科技/有限公司）」不强猜——留空
     # 城市兜底：已知城市名命中（含「工作城市：」以外的正文提及）
     if "city" not in draft:
@@ -92,6 +96,7 @@ def parse_jd_text(text: str, *, url: str | None = None) -> dict[str, Any]:
         if v:
             draft[field] = v
             notes.append(f"{field}：来自文本标签")
+    _fallback_title(text, draft, notes)
     _fallback_core(text, draft, notes)
     _fallback_more(text, draft, notes)
     # URL：显式参数优先，其次正文第一个链接
