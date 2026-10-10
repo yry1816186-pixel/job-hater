@@ -40,8 +40,8 @@ _DATE_RANGE_RE = re.compile(
     r"(?:(?P<e_y>\d{4})\s*[./年\-]?\s*(?P<e_m>\d{1,2})?\s*月?|(?P<now>至今|现在|present|current|now))",
     re.I,
 )
-_SCHOOL_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z（）()·\s]{2,24}?(?:大学|学院|学校|university|institute)", re.I)
-_MAJOR_RE = re.compile(r"([\u4e00-\u9fa5A-Za-z]{2,24})专业")
+_SCHOOL_RE = re.compile(r"[一-龥A-Za-z（）()·\s]{2,24}?(?:大学|学院|学校|university|institute)", re.I)
+_MAJOR_RE = re.compile(r"([一-龥A-Za-z]{2,24})专业")
 _DEGREE_WORDS = [
     ("博士", "博士"), ("phd", "博士"), ("博士", "博士"),
     ("硕士", "硕士"), ("研究生", "硕士"), ("master", "硕士"), ("mba", "硕士"),
@@ -56,8 +56,8 @@ _POSITION_WORDS = (
 _POSITION_RE = re.compile(_POSITION_WORDS, re.I)
 _SKILL_VERB_RE = re.compile(r"^(熟悉|熟练掌握|熟练使用|熟练应用|精通|熟练|掌握|了解|具备|会用|能使用?|使用)+")
 _SKILL_SPLIT_RE = re.compile(r"[、，,;；/｜|·]+\s*")
-_NAME_LABEL_RE = re.compile(r"^\s*姓名\s*[:：]?\s*(?P<name>[\u4e00-\u9fa5A-Za-z·]{2,20})")
-_NAME_BARE_RE = re.compile(r"^[\u4e00-\u9fa5·]{2,4}$|^[A-Za-z][A-Za-z .]{1,24}$")
+_NAME_LABEL_RE = re.compile(r"^\s*姓名\s*[:：]?\s*(?P<name>[一-龥A-Za-z·]{2,20})")
+_NAME_BARE_RE = re.compile(r"^[一-龥·]{2,4}$|^[A-Za-z][A-Za-z .]{1,24}$")
 _NAME_EXCLUDE = re.compile(
     r"简历|求职|电话|邮箱|手机|意向|大学|学院|学校|届|先生|女士|小姐|"
     r"工程师|经理|设计|分析|开发|运营|实习|产品|tel|phone|email|resume"
@@ -190,18 +190,12 @@ def _clean_token(t: str) -> str:
 def _split_header_parts(rest: str) -> list[str]:
     # 全角空格（U+3000）是中文简历最常用的字段分隔符，单个即分隔；
     # 半角空格要 2 个以上才算分隔（避免切开「后端 开发」这类词内空格）
-    parts = re.split(r"\u3000|[｜|@/／]|\s{2,}", rest)
+    parts = re.split(r"　|[｜|@/／]|\s{2,}", rest)
     return [_clean_token(p) for p in parts if _clean_token(p)]
 
 
-def parse_resume_text(text: str) -> dict:
-    """纯文本简历 → JSON Resume 形状草稿 + warnings。
-
-    只提取确定性内容：段没找到→warning；公司/职位分不开→warning；
-    所有结果都交给用户核对（导入不产生免检特权）。
-    """
-    warnings: list[str] = []
-    lines = [ln.rstrip() for ln in text.splitlines()]
+def _split_sections(lines: list[str]) -> tuple[dict[str, list[str]], list[str]]:
+    """行 → (分节字典, 头部前 6 个非空行)。"""
     sections: dict[str, list[str]] = {}
     current: str | None = None
     for ln in lines:
@@ -215,49 +209,64 @@ def parse_resume_text(text: str) -> dict:
         if current:
             sections[current].append(ln)
     header = [ln for ln in lines if ln.strip()][:6]
+    return sections, header
 
-    # ---- basics ----
-    name = ""
+
+def _parse_name(header: list[str]) -> str:
+    """姓名：先「姓名：张三」标签，再头部裸短中文名（排除邮箱/标题噪声）。"""
     for ln in header:
         m = _NAME_LABEL_RE.match(ln)
-        if m and not name:
-            name = m.group("name").strip()
-    if not name:
-        for ln in header:
-            body = _clean_token(_strip_heading(ln))
-            if _NAME_BARE_RE.match(body) and not _NAME_EXCLUDE.search(body.lower()) and not _EMAIL_RE.search(ln):
-                name = body
-                break
-    if not name:
-        warnings.append("没能识别出姓名——请在下一步手动填写")
+        if m:
+            return m.group("name").strip()
+    for ln in header:
+        body = _clean_token(_strip_heading(ln))
+        if _NAME_BARE_RE.match(body) and not _NAME_EXCLUDE.search(body.lower()) and not _EMAIL_RE.search(ln):
+            return body
+    return ""
 
-    email_m = _EMAIL_RE.search(text)
-    phone_m = _PHONE_RE.search(text)
-    email = email_m.group() if email_m else ""
-    phone = phone_m.group() if phone_m else ""
 
-    label = ""
+def _parse_label(sections: dict, header: list[str]) -> str:
+    """求职意向（label）：objective 段首行，其次头部「求职意向：xxx」。"""
     obj_lines = sections.get("objective") or []
     if obj_lines:
         first = _clean_token(_strip_heading(obj_lines[0]))
         first = re.sub(r"^求职意向\s*[:：]?\s*", "", first)
-        if first:
-            label = first[:120]
-    else:
-        for ln in header:
-            m = re.search(r"求职意向\s*[:：]\s*(.{2,60})", ln)
-            if m:
-                label = _clean_token(m.group(1))[:120]
-                break
+        return first[:120]
+    for ln in header:
+        m = re.search(r"求职意向\s*[:：]\s*(.{2,60})", ln)
+        if m:
+            return _clean_token(m.group(1))[:120]
+    return ""
 
-    summary = ""
-    if sections.get("summary"):
-        summary = _clean_token(" ".join(x.strip() for x in sections["summary"] if x.strip()))[:400]
 
-    # ---- education ----
+def _edu_major(body: str, school: str) -> str:
+    """专业名：「xx专业」标签 → 括号外兜底（去学校/日期/学位词后最长中文串）。"""
+    major_m = _MAJOR_RE.search(body)
+    if major_m:
+        return major_m.group(1)
+    m2 = re.search(r"专业\s*[:：]\s*([一-龥A-Za-z]{2,24})", body)
+    if m2:
+        return m2.group(1)
+    # 兜底：去掉学校/日期/学位词后，剩下最长的中文串多为专业名
+    # （如「计算机科学与技术」不带「专业」后缀的写法）
+    remainder = body.replace(school, " ")
+    remainder = _DATE_RANGE_RE.sub(" ", remainder)
+    for word, _ in _DEGREE_WORDS:
+        remainder = remainder.replace(word, " ")
+    remainder = re.sub(r"GPA|绩点|排名|成绩|分数|[（(]([^)）]*)[)）]", " ", remainder, flags=re.I)
+    for part in _split_header_parts(remainder):
+        if (
+            2 <= len(part) <= 20
+            and re.search(r"[一-龥]", part)
+            and not re.search(r"大学|学院|学校|至今|\d", part)
+        ):
+            return part
+    return ""
+
+
+def _parse_education(sections: dict) -> list[dict]:
     education: list[dict] = []
-    edu_lines = sections.get("education") or []
-    for ln in edu_lines:
+    for ln in sections.get("education") or []:
         body = ln.strip()
         if not body:
             continue
@@ -273,44 +282,20 @@ def parse_resume_text(text: str) -> dict:
             if word in body.lower():
                 degree = canonical
                 break
-        major = ""
-        major_m = _MAJOR_RE.search(body)
-        if major_m:
-            major = major_m.group(1)
-        else:
-            m2 = re.search(r"专业\s*[:：]\s*([\u4e00-\u9fa5A-Za-z]{2,24})", body)
-            if m2:
-                major = m2.group(1)
-        if not major:
-            # 兜底：去掉学校/日期/学位词后，剩下最长的中文串多为专业名
-            # （如「计算机科学与技术」不带「专业」后缀的写法）
-            remainder = body.replace(school, " ")
-            remainder = _DATE_RANGE_RE.sub(" ", remainder)
-            for word, _ in _DEGREE_WORDS:
-                remainder = remainder.replace(word, " ")
-            remainder = re.sub(r"GPA|绩点|排名|成绩|分数|[（(]([^)）]*)[)）]", " ", remainder, flags=re.I)
-            for part in _split_header_parts(remainder):
-                if (
-                    2 <= len(part) <= 20
-                    and re.search(r"[\u4e00-\u9fa5]", part)
-                    and not re.search(r"大学|学院|学校|至今|\d", part)
-                ):
-                    major = part
-                    break
         start, end, _cur = _find_dates(body)
         education.append({
-            "institution": school, "studyType": degree, "area": major,
+            "institution": school, "studyType": degree, "area": _edu_major(body, school),
             "startDate": start, "endDate": end,
         })
-    if not education:
-        warnings.append("没识别到教育背景——请在下一步核对补充（学历影响岗位门槛判断）")
+    return education
 
-    # ---- work ----
-    work: list[dict] = []
-    work_lines = sections.get("work") or []
+
+def _work_entries(lines: list[str]) -> list[dict]:
+    """经历段行分组：带日期的非 bullet 行是条目头部，其余行归入当前条目描述；
+    段首无日期行也当头部（时间缺失交给后续 warning）。"""
     entries: list[dict] = []
     cur: dict | None = None
-    for ln in work_lines:
+    for ln in lines:
         body = ln.strip()
         if not body:
             continue
@@ -325,49 +310,61 @@ def parse_resume_text(text: str) -> dict:
             # 段首就出现的无日期行：也当一条经历的头部（时间缺失警告）
             cur = {"line": body, "desc": []}
             entries.append(cur)
-    for idx, ent in enumerate(entries, 1):
-        start, end, is_cur = _find_dates(ent["line"])
-        rest = _DATE_RANGE_RE.sub(" ", ent["line"])
-        parts = _split_header_parts(rest)
-        employer, position = "", ""
-        pos_hits = [p for p in parts if _POSITION_RE.search(p)]
-        if pos_hits:
-            position = pos_hits[0]
-            others = [p for p in parts if p != position]
-            employer = others[0] if others else ""
-        elif len(parts) >= 2:
-            employer, position = max(parts, key=len), min(parts, key=len)
-        elif len(parts) == 1:
-            employer, position = parts[0], ""
-        if employer and not position:
-            warnings.append(f"第 {idx} 段经历没分清公司/职位——请在下一步核对")
-        if not employer:
-            warnings.append(f"第 {idx} 段经历没识别到公司名——请在下一步核对")
-        desc = "\n".join(d for d in ent["desc"] if d)
-        work.append({
-            "name": employer, "position": position,
-            "startDate": start, "endDate": end if not is_cur else "",
-            "summary": desc,
-            **({"_current": True} if is_cur else {}),
-        })
-    if not work:
-        warnings.append("没识别到工作/实习经历——应届生没有实习属正常，可跳过")
+    return entries
 
-    # ---- projects ----
-    projects: list[dict] = []
-    proj_lines = sections.get("projects") or []
-    p_entries: list[dict] = []
-    p_cur: dict | None = None
-    for ln in proj_lines:
+
+def _work_head(parts: list[str]) -> tuple[str, str]:
+    """经历头部 → (公司, 职位)：职位词优先，其次长短分（长者公司）。"""
+    pos_hits = [p for p in parts if _POSITION_RE.search(p)]
+    if pos_hits:
+        position = pos_hits[0]
+        others = [p for p in parts if p != position]
+        employer = others[0] if others else ""
+        return employer, position
+    if len(parts) >= 2:
+        return max(parts, key=len), min(parts, key=len)
+    if len(parts) == 1:
+        return parts[0], ""
+    return "", ""
+
+
+def _work_entry(idx: int, ent: dict, warnings: list[str]) -> dict:
+    """单条经历 → JSON Resume work 条目（公司/职位识别不清时记 warning）。"""
+    start, end, is_cur = _find_dates(ent["line"])
+    rest = _DATE_RANGE_RE.sub(" ", ent["line"])
+    employer, position = _work_head(_split_header_parts(rest))
+    if employer and not position:
+        warnings.append(f"第 {idx} 段经历没分清公司/职位——请在下一步核对")
+    if not employer:
+        warnings.append(f"第 {idx} 段经历没识别到公司名——请在下一步核对")
+    desc = "\n".join(d for d in ent["desc"] if d)
+    return {
+        "name": employer, "position": position,
+        "startDate": start, "endDate": end if not is_cur else "",
+        "summary": desc,
+        **({"_current": True} if is_cur else {}),
+    }
+
+
+def _project_entries(lines: list[str]) -> list[dict]:
+    """项目段行分组：非 bullet 行是条目头部，bullet 行归入当前条目描述。"""
+    entries: list[dict] = []
+    cur: dict | None = None
+    for ln in lines:
         body = ln.strip()
         if not body:
             continue
         if not _BULLET_RE.match(body):
-            p_cur = {"line": body, "desc": []}
-            p_entries.append(p_cur)
-        elif p_cur is not None:
-            p_cur["desc"].append(_BULLET_RE.sub("", body).strip())
-    for ent in p_entries:
+            cur = {"line": body, "desc": []}
+            entries.append(cur)
+        elif cur is not None:
+            cur["desc"].append(_BULLET_RE.sub("", body).strip())
+    return entries
+
+
+def _parse_projects(sections: dict) -> list[dict]:
+    projects: list[dict] = []
+    for ent in _project_entries(sections.get("projects") or []):
         head = _clean_token(ent["line"])
         head = _clean_token(_DATE_RANGE_RE.sub(" ", head))  # 去掉首尾的时间范围
         role = ""
@@ -379,8 +376,11 @@ def parse_resume_text(text: str) -> dict:
             "name": head[:80], "role": role,
             "description": "\n".join(d for d in ent["desc"] if d),
         })
+    return projects
 
-    # ---- skills ----
+
+def _parse_skills(sections: dict) -> list[dict]:
+    """技能段 → 词条列表：剥 bullet/动词/标签前缀后分词，去重，上限 40。"""
     skills: list[dict] = []
     seen: set[str] = set()
     for ln in sections.get("skills") or []:
@@ -388,25 +388,79 @@ def parse_resume_text(text: str) -> dict:
         body = _SKILL_VERB_RE.sub("", body)
         body = re.sub(r"等[。.,，]?$", "", body.strip())
         # 「编程语言：Java、Python」→ 标签前缀拆掉，值进入分词
-        body = re.sub(r"^[\u4e00-\u9fa5A-Za-z]{2,8}\s*[:：]\s*", "", body)
+        body = re.sub(r"^[一-龥A-Za-z]{2,8}\s*[:：]\s*", "", body)
         for token in _SKILL_SPLIT_RE.split(body):
             t = _clean_token(_SKILL_VERB_RE.sub("", token))  # 逐词再剥「了解 Python」的动词
-            t = re.split(r"\s*的(?=[\u4e00-\u9fa5])", t)[0].strip()   # 「Redis 的使用与调优」→ Redis
+            t = re.split(r"\s*的(?=[一-龥])", t)[0].strip()   # 「Redis 的使用与调优」→ Redis
             if not (1 <= len(t) <= 30) or t.lower() in seen:
                 continue
             seen.add(t.lower())
             skills.append({"name": t})
         if len(skills) >= 40:
             break
-    if not skills:
-        warnings.append("没识别到技能段——技能是匹配打分的核心输入，请补上")
+    return skills
 
-    # ---- awards ----
-    awards = [
+
+def _parse_awards(sections: dict) -> list[dict]:
+    return [
         {"title": _clean_token(_BULLET_RE.sub("", ln))}
         for ln in sections.get("awards") or []
         if _clean_token(_BULLET_RE.sub("", ln))
     ][:20]
+
+
+def _find_contact(text: str) -> tuple[str, str]:
+    """全文找 (email, phone)，找不到为空串。"""
+    email_m = _EMAIL_RE.search(text)
+    phone_m = _PHONE_RE.search(text)
+    return email_m.group() if email_m else "", phone_m.group() if phone_m else ""
+
+
+def _parse_summary(sections: dict) -> str:
+    if not sections.get("summary"):
+        return ""
+    return _clean_token(" ".join(x.strip() for x in sections["summary"] if x.strip()))[:400]
+
+
+def parse_resume_text(text: str) -> dict:
+    """纯文本简历 → JSON Resume 形状草稿 + warnings。
+
+    只提取确定性内容：段没找到→warning；公司/职位分不开→warning；
+    所有结果都交给用户核对（导入不产生免检特权）。
+    """
+    warnings: list[str] = []
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    sections, header = _split_sections(lines)
+
+    # ---- basics ----
+    name = _parse_name(header)
+    if not name:
+        warnings.append("没能识别出姓名——请在下一步手动填写")
+    email, phone = _find_contact(text)
+    label = _parse_label(sections, header)
+    summary = _parse_summary(sections)
+
+    # ---- education ----
+    education = _parse_education(sections)
+    if not education:
+        warnings.append("没识别到教育背景——请在下一步核对补充（学历影响岗位门槛判断）")
+
+    # ---- work ----
+    work = [_work_entry(idx, ent, warnings)
+            for idx, ent in enumerate(_work_entries(sections.get("work") or []), 1)]
+    if not work:
+        warnings.append("没识别到工作/实习经历——应届生没有实习属正常，可跳过")
+
+    # ---- projects ----
+    projects = _parse_projects(sections)
+
+    # ---- skills ----
+    skills = _parse_skills(sections)
+    if not skills:
+        warnings.append("没识别到技能段——技能是匹配打分的核心输入，请补上")
+
+    # ---- awards ----
+    awards = _parse_awards(sections)
 
     draft = {
         "basics": {
@@ -500,47 +554,79 @@ class ResumeImportService:
         return not isinstance(AIService(self.con).active_provider(), NoneProvider)
 
 
+def _vjr_str(v, limit: int) -> str:
+    return str(v or "")[:limit]
+
+
+def _vjr_work(data: dict) -> list[dict]:
+    out = []
+    for w in (data.get("work") or [])[:30]:
+        if not isinstance(w, dict):
+            continue
+        out.append({
+            "name": _vjr_str(w.get("name"), 80), "position": _vjr_str(w.get("position"), 80),
+            "startDate": _vjr_str(w.get("startDate"), 10), "endDate": _vjr_str(w.get("endDate"), 10),
+            "summary": _vjr_str(w.get("summary"), 2000),
+        })
+    return out
+
+
+def _vjr_education(data: dict) -> list[dict]:
+    out = []
+    for e in (data.get("education") or [])[:10]:
+        if not isinstance(e, dict):
+            continue
+        out.append({
+            "institution": _vjr_str(e.get("institution") or e.get("school"), 80),
+            "studyType": _vjr_str(e.get("studyType") or e.get("degree"), 20),
+            "area": _vjr_str(e.get("area") or e.get("major"), 60),
+            "startDate": _vjr_str(e.get("startDate"), 10), "endDate": _vjr_str(e.get("endDate"), 10),
+        })
+    return out
+
+
+def _vjr_projects(data: dict) -> list[dict]:
+    out = []
+    for p in (data.get("projects") or [])[:30]:
+        if not isinstance(p, dict):
+            continue
+        out.append({
+            "name": _vjr_str(p.get("name"), 80), "role": _vjr_str(p.get("role"), 40),
+            "description": _vjr_str(p.get("description"), 2000),
+        })
+    return out
+
+
+def _vjr_skills(data: dict) -> list[dict]:
+    out = []
+    for s in (data.get("skills") or [])[:60]:
+        if isinstance(s, dict) and str(s.get("name") or "").strip():
+            kws = [str(k).strip() for k in (s.get("keywords") or []) if str(k).strip()][:8]
+            out.append({"name": str(s["name"])[:40], "keywords": kws})
+        elif isinstance(s, str) and s.strip():
+            out.append({"name": s.strip()[:40]})
+    return out
+
+
+def _vjr_awards(data: dict) -> list[dict]:
+    out = []
+    for a in (data.get("awards") or [])[:20]:
+        if not isinstance(a, dict):
+            continue
+        out.append({"title": _vjr_str(a.get("title"), 120)})
+    return out
+
+
 def _validated_json_resume(data: dict) -> dict:
     """宽松校验 JSON Resume 形状：六大段缺的补空，字段非法的丢弃（不臆造）。"""
-    out = {
+    return {
         "basics": {
             k: str((data.get("basics") or {}).get(k) or "")[:400]
             for k in ("name", "label", "summary", "email", "phone")
         },
-        "work": [], "education": [], "projects": [], "skills": [], "awards": [],
+        "work": _vjr_work(data),
+        "education": _vjr_education(data),
+        "projects": _vjr_projects(data),
+        "skills": _vjr_skills(data),
+        "awards": _vjr_awards(data),
     }
-    for w in (data.get("work") or [])[:30]:
-        if not isinstance(w, dict):
-            continue
-        out["work"].append({
-            "name": str(w.get("name") or "")[:80], "position": str(w.get("position") or "")[:80],
-            "startDate": str(w.get("startDate") or "")[:10], "endDate": str(w.get("endDate") or "")[:10],
-            "summary": str(w.get("summary") or "")[:2000],
-        })
-    for e in (data.get("education") or [])[:10]:
-        if not isinstance(e, dict):
-            continue
-        out["education"].append({
-            "institution": str(e.get("institution") or e.get("school") or "")[:80],
-            "studyType": str(e.get("studyType") or e.get("degree") or "")[:20],
-            "area": str(e.get("area") or e.get("major") or "")[:60],
-            "startDate": str(e.get("startDate") or "")[:10], "endDate": str(e.get("endDate") or "")[:10],
-        })
-    for p in (data.get("projects") or [])[:30]:
-        if not isinstance(p, dict):
-            continue
-        out["projects"].append({
-            "name": str(p.get("name") or "")[:80], "role": str(p.get("role") or "")[:40],
-            "description": str(p.get("description") or "")[:2000],
-        })
-    for s in (data.get("skills") or [])[:60]:
-        if isinstance(s, dict) and str(s.get("name") or "").strip():
-            kws = [str(k).strip() for k in (s.get("keywords") or []) if str(k).strip()][:8]
-            out["skills"].append({"name": str(s["name"])[:40], "keywords": kws})
-        elif isinstance(s, str) and s.strip():
-            out["skills"].append({"name": s.strip()[:40]})
-    for a in (data.get("awards") or [])[:20]:
-        if not isinstance(a, dict):
-            continue
-        out["awards"].append({"title": str(a.get("title") or "")[:120]})
-    return out
