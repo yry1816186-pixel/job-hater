@@ -293,6 +293,103 @@ class ScanProgress:
         }
 
 
+def _match_direct(cand: bytes, anchors: list[bytes]) -> bool:
+    """直通式密钥匹配：任一锚点库首块 AES 快筛 + 终审通过。"""
+    return any(quick_screen(cand, p1) and verify_key(cand, p1) for p1 in anchors)
+
+
+def _match_password(pw: bytes, anchors: list[bytes], xor_keys: list[bytes]) -> bytes | None:
+    """密码式匹配: 直通 + XOR 混淆两种形态 × 全锚点。返回 enc_key。"""
+    forms = [pw] + [bytes(a ^ b for a, b in zip(pw, xk, strict=True)) for xk in xor_keys]
+    for form in forms:
+        for p1 in anchors:
+            ek = verify_as_password(form, p1)
+            if ek is not None:
+                return ek
+    return None
+
+
+def _env_key_candidate(anchors: list[bytes]) -> bytes | None:
+    """环境变量 JOBHATER_WECHAT_KEY（64 位 hex）优先验证通道（离线可用）。"""
+    import os
+
+    env_key = os.environ.get("JOBHATER_WECHAT_KEY", "").strip()
+    if len(env_key) != 64:
+        return None
+    try:
+        cand = bytes.fromhex(env_key)
+    except ValueError:
+        return None
+    if not cand:
+        return None
+    if _match_direct(cand, anchors):
+        return cand
+    for p1 in anchors:
+        ek = verify_as_password(cand, p1)
+        if ek is not None:
+            return ek
+    return None
+
+
+def _report(progress, prog: ScanProgress) -> None:
+    if progress:
+        progress(prog)
+
+
+def _chunk_candidates_hit(
+    data: bytes, k, h, anchors: list[bytes], xor_keys: list[bytes], prog: ScanProgress,
+) -> bytes | None:
+    """单块数据的三路候选验证（hex 串/结构定位/原始字节），命中即返回。"""
+    for cand in _hex_candidates(data):
+        prog.candidates += 1
+        if _match_direct(cand, anchors):
+            return cand
+    # 结构定位候选 → 密码式验证（新版 WCDB; 已熵筛）
+    for pw in _struct_candidates(data, lambda a, _h=h: _read(k, _h, a, 32)):
+        prog.candidates += 1
+        ek = _match_password(pw, anchors, xor_keys)
+        if ek is not None:
+            return ek
+    for cand in _raw_candidates(data):
+        prog.candidates += 1
+        if _match_direct(cand, anchors):
+            return cand
+    return None
+
+
+def _scan_memory(
+    k, targets, anchors: list[bytes], xor_keys: list[bytes],
+    prog: ScanProgress, progress, stop_check,
+) -> tuple[bool, bytes | None]:
+    """逐进程逐区域逐块扫描。返回 (stopped, key)：
+    stop_check 触发 → (True, None)（phase 已置 idle 并已上报）；
+    命中 → (False, key)；扫完无命中 → (False, None)。"""
+    for pid, _mem in targets:
+        h = k.OpenProcess(0x0410, False, pid)
+        if not h:
+            continue
+        try:
+            regions = _regions(k, h)
+            prog.total_bytes += sum(s for _, s in regions)
+            for base, size in regions:
+                if stop_check and stop_check():
+                    prog.phase = "idle"
+                    _report(progress, prog)
+                    return True, None
+                for off in range(0, size, _CHUNK):
+                    data = _read(k, h, base + off, min(_CHUNK, size - off))
+                    if not data:
+                        continue
+                    prog.scanned_bytes += len(data)
+                    hit = _chunk_candidates_hit(data, k, h, anchors, xor_keys, prog)
+                    if hit is not None:
+                        return False, hit
+                _report(progress, prog)
+        finally:
+            k.CloseHandle(h)
+    return False, None
+
+
 def find_key(
     page1: bytes | list[bytes],
     *,
@@ -312,93 +409,21 @@ def find_key(
     anchors = [page1] if isinstance(page1, (bytes, bytearray)) else list(page1)
     if not anchors:
         return None
-    import os
-
-    env_key = os.environ.get("JOBHATER_WECHAT_KEY", "").strip()
-    if len(env_key) == 64:
-        try:
-            cand = bytes.fromhex(env_key)
-        except ValueError:
-            cand = b""
-        if cand:
-            if any(quick_screen(cand, p1) and verify_key(cand, p1) for p1 in anchors):
-                return cand
-            for p1 in anchors:
-                ek = verify_as_password(cand, p1)
-                if ek is not None:
-                    return ek
+    env_hit = _env_key_candidate(anchors)
+    if env_hit is not None:
+        return env_hit
     api = _api()
     if api is None:
         return None
     k, _p = api
     targets = weixin_pids()
     prog = ScanProgress(phase="scanning", pids=[pid for pid, _ in targets])
-    if progress:
-        progress(prog)
-
-    def _match(cand: bytes) -> bool:
-        return any(quick_screen(cand, p1) and verify_key(cand, p1) for p1 in anchors)
-
+    _report(progress, prog)
     # DLL XOR 混淆密钥（新版 WCDB 密码式验证所需; 提取失败退化为直通）
     xor_keys = dll_xor_keys()
-
-    def _match_password(pw: bytes) -> bytes | None:
-        """密码式: 直通 + XOR 混淆两种形态 × 全锚点。返回 enc_key。"""
-        forms = [pw] + [bytes(a ^ b for a, b in zip(pw, xk, strict=True)) for xk in xor_keys]
-        for form in forms:
-            for p1 in anchors:
-                ek = verify_as_password(form, p1)
-                if ek is not None:
-                    return ek
+    stopped, hit = _scan_memory(k, targets, anchors, xor_keys, prog, progress, stop_check)
+    if stopped:
         return None
-
-    for pid, _mem in targets:
-        h = k.OpenProcess(0x0410, False, pid)
-        if not h:
-            continue
-        try:
-            regions = _regions(k, h)
-            prog.total_bytes += sum(s for _, s in regions)
-            for base, size in regions:
-                if stop_check and stop_check():
-                    prog.phase = "idle"
-                    if progress:
-                        progress(prog)
-                    return None
-                for off in range(0, size, _CHUNK):
-                    data = _read(k, h, base + off, min(_CHUNK, size - off))
-                    if not data:
-                        continue
-                    prog.scanned_bytes += len(data)
-                    for cand in _hex_candidates(data):
-                        prog.candidates += 1
-                        if _match(cand):
-                            prog.phase = "done"
-                            if progress:
-                                progress(prog)
-                            return cand
-                    # 结构定位候选 → 密码式验证（新版 WCDB; 已熵筛）
-                    proc_handle = h
-                    for pw in _struct_candidates(data, lambda a, _h=proc_handle: _read(k, _h, a, 32)):
-                            prog.candidates += 1
-                            ek = _match_password(pw)
-                            if ek is not None:
-                                prog.phase = "done"
-                                if progress:
-                                    progress(prog)
-                                return ek
-                    for cand in _raw_candidates(data):
-                        prog.candidates += 1
-                        if _match(cand):
-                            prog.phase = "done"
-                            if progress:
-                                progress(prog)
-                            return cand
-                if progress:
-                    progress(prog)
-        finally:
-            k.CloseHandle(h)
     prog.phase = "done"
-    if progress:
-        progress(prog)
-    return None
+    _report(progress, prog)
+    return hit

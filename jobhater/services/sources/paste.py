@@ -34,27 +34,17 @@ _CITIES = [
 ]
 
 
-def parse_jd_text(text: str, *, url: str | None = None) -> dict[str, Any]:
-    """自由文本 → 结构化草稿。附带解析置信说明（extras.parse_notes）。"""
-    text = text.strip()
-    if not text:
-        raise ValueError("JD 文本为空")
-    notes: list[str] = []
-    draft: dict[str, Any] = {"description": tp.clean_whitespace(text)}
+def _label(field: str, text: str) -> str | None:
+    """单字段标签抽取：「职位：xxx」等行首标签，值清洗后空则 None。"""
+    m = _LABEL_PATTERNS[field].search(text)
+    if m:
+        v = m.group(1).strip().strip("；;，,。")
+        return v or None
+    return None
 
-    def _label(field: str) -> str | None:
-        m = _LABEL_PATTERNS[field].search(text)
-        if m:
-            v = m.group(1).strip().strip("；;，,。")
-            return v or None
-        return None
 
-    for field in ("title", "company", "city", "department", "experience", "education", "salary"):
-        v = _label(field)
-        if v:
-            draft[field] = v
-            notes.append(f"{field}：来自文本标签")
-
+def _fallback_core(text: str, draft: dict, notes: list) -> None:
+    """标题/城市/薪资三字段的无标签兜底（都标注需人工确认）。"""
     # 标题兜底：首行短文本（≤28字、无句号）视作标题候选，标注不确定
     if "title" not in draft:
         first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
@@ -74,7 +64,10 @@ def parse_jd_text(text: str, *, url: str | None = None) -> dict[str, Any]:
             draft["salary"] = m.group(1).strip()
             notes.append("salary：正文模式命中")
             break
-    # 经验/学历兜底
+
+
+def _fallback_more(text: str, draft: dict, notes: list) -> None:
+    """经验/学历两字段的无标签兜底。"""
     if "experience" not in draft:
         years = tp.parse_experience_years(text[:600])
         if years is not None:
@@ -85,6 +78,22 @@ def parse_jd_text(text: str, *, url: str | None = None) -> dict[str, Any]:
         if m:
             draft["education"] = m.group(1)
             notes.append("education：正文解析")
+
+
+def parse_jd_text(text: str, *, url: str | None = None) -> dict[str, Any]:
+    """自由文本 → 结构化草稿。附带解析置信说明（extras.parse_notes）。"""
+    text = text.strip()
+    if not text:
+        raise ValueError("JD 文本为空")
+    notes: list[str] = []
+    draft: dict[str, Any] = {"description": tp.clean_whitespace(text)}
+    for field in ("title", "company", "city", "department", "experience", "education", "salary"):
+        v = _label(field, text)
+        if v:
+            draft[field] = v
+            notes.append(f"{field}：来自文本标签")
+    _fallback_core(text, draft, notes)
+    _fallback_more(text, draft, notes)
     # URL：显式参数优先，其次正文第一个链接
     if url:
         draft["url"] = url

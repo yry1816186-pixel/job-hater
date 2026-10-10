@@ -152,6 +152,51 @@ def _name2id_map(con: sqlite3.Connection) -> dict[int, str]:
     return out
 
 
+def _decode_content(raw) -> str:
+    """消息内容解码：bytes 先试 zstd 解压，再按 UTF-8 容错解码为 str。"""
+    content = _try_zstd(raw) if isinstance(raw, (bytes, bytearray)) else (raw or "")
+    if isinstance(content, (bytes, bytearray)):
+        content = bytes(content).decode("utf-8", errors="replace")
+    return content
+
+
+def _room_split(sender: str, content: str, is_room: bool) -> tuple[str, str]:
+    """群聊消息「发送者ID:
+正文」前缀剥离（有前缀且非空才改写 sender）。"""
+    if is_room and ":\n" in content:
+        head, body = content.split(":\n", 1)
+        if head:
+            return head.strip(), body
+    return sender, content
+
+
+def _row_message(row, *, talker, talker_name, is_room, self_wxid,
+                 contacts: dict, name2id: dict, wanted: set[int]) -> WeChatMessage | None:
+    """单行消息 → 规范化 WeChatMessage；类型不在关注集或无时间戳返回 None。"""
+    local_type, sender_id, create_time, _status, raw = row
+    real_type = local_type & TYPE_MASK if local_type is not None else 0
+    if real_type not in wanted or create_time is None:
+        return None
+    sender = name2id.get(sender_id, "" if sender_id is None else str(sender_id))
+    content = _decode_content(raw)
+    sender, content = _room_split(sender, content, is_room)
+    if real_type == 49:
+        content = appmsg_to_text(content)
+    sender_info = contacts.get(sender, {})
+    is_self = (not is_room and talker == self_wxid) or sender == self_wxid
+    return WeChatMessage(
+        talker=talker,
+        talker_name=talker_name,
+        is_chatroom=is_room,
+        sender=sender or talker,
+        sender_name=sender_info.get("name", sender or talker_name),
+        is_self=is_self,
+        msg_type=real_type,
+        create_time=int(create_time),
+        content=content.strip(),
+    )
+
+
 def iter_messages(
     message_dbs: list[Path],
     contacts: dict[str, dict],
@@ -194,33 +239,13 @@ def iter_messages(
                     ).fetchall()
                 except sqlite3.OperationalError:
                     continue
-                for local_type, sender_id, create_time, _status, raw in rows:
-                    real_type = local_type & TYPE_MASK if local_type is not None else 0
-                    if real_type not in wanted or create_time is None:
-                        continue
-                    sender = name2id.get(sender_id, "" if sender_id is None else str(sender_id))
-                    content = _try_zstd(raw) if isinstance(raw, (bytes, bytearray)) else (raw or "")
-                    if isinstance(content, (bytes, bytearray)):
-                        content = bytes(content).decode("utf-8", errors="replace")
-                    if is_room and ":\n" in content:
-                        head, body = content.split(":\n", 1)
-                        if head:
-                            sender = head.strip()
-                            content = body
-                    if real_type == 49:
-                        content = appmsg_to_text(content)
-                    sender_info = contacts.get(sender, {})
-                    is_self = (not is_room and talker == self_wxid) or sender == self_wxid
-                    yield WeChatMessage(
-                        talker=talker,
-                        talker_name=talker_name,
-                        is_chatroom=is_room,
-                        sender=sender or talker,
-                        sender_name=sender_info.get("name", sender or talker_name),
-                        is_self=is_self,
-                        msg_type=real_type,
-                        create_time=int(create_time),
-                        content=content.strip(),
+                for row in rows:
+                    msg = _row_message(
+                        row, talker=talker, talker_name=talker_name, is_room=is_room,
+                        self_wxid=self_wxid, contacts=contacts, name2id=name2id,
+                        wanted=wanted,
                     )
+                    if msg is not None:
+                        yield msg
         finally:
             con.close()
