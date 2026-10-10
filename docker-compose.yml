@@ -5,6 +5,9 @@ services:
       # 默认只绑回环（API 无认证，见 SECURITY.md 部署注意）；
       # 需要局域网访问时自行改为 "8787:8787" 并加防火墙/反代认证
       - "127.0.0.1:8787:8787"
+    # 需要注入环境变量时：复制 .env.example 为 .env，取消下面两行注释
+    # env_file:
+    #   - .env
     volumes:
       - jobhater-data:/data
     restart: unless-stopped
