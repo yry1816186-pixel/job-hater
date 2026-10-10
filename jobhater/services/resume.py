@@ -34,7 +34,7 @@ class ResumeError(ValueError):
     pass
 
 
-def _master_work(experiences: list) -> list[dict]:
+def master_work(experiences: list) -> list[dict]:
     return [
         {
             "name": e.employer,
@@ -49,7 +49,7 @@ def _master_work(experiences: list) -> list[dict]:
     ]
 
 
-def _master_education(educations: list) -> list[dict]:
+def master_education(educations: list) -> list[dict]:
     return [
         {
             "school": e.school, "degree": e.degree or "", "major": e.major or "",
@@ -61,7 +61,7 @@ def _master_education(educations: list) -> list[dict]:
     ]
 
 
-def _master_projects(projects: list) -> list[dict]:
+def master_projects(projects: list) -> list[dict]:
     return [
         {
             "name": p.name, "role": p.role or "", "url": p.url or "",
@@ -73,14 +73,14 @@ def _master_projects(projects: list) -> list[dict]:
     ]
 
 
-def _master_skills(skills: list) -> list[dict]:
+def master_skills(skills: list) -> list[dict]:
     return [
         {"name": s.name, "level": s.level or 0, "keywords": list(s.aliases)}
         for s in skills
     ]
 
 
-def _master_awards(awards: list) -> list[dict]:
+def master_awards(awards: list) -> list[dict]:
     return [
         {"title": ev.normalized_fact or ev.original_text[:60],
          "date": "", "evidence_ids": [ev.id]}
@@ -476,11 +476,11 @@ class ResumeService:
                 "phone": profile.phone or "",
                 "email": profile.email or "",
             },
-            "work": _master_work(ps.list_experiences(profile_id)),
-            "education": _master_education(ps.list_educations(profile_id)),
-            "projects": _master_projects(ps.list_projects(profile_id)),
-            "skills": _master_skills(ps.list_skills(profile_id)),
-            "awards": _master_awards(ps.list_evidence(profile_id, only_confirmed=True)),
+            "work": master_work(ps.list_experiences(profile_id)),
+            "education": master_education(ps.list_educations(profile_id)),
+            "projects": master_projects(ps.list_projects(profile_id)),
+            "skills": master_skills(ps.list_skills(profile_id)),
+            "awards": master_awards(ps.list_evidence(profile_id, only_confirmed=True)),
         }
         rid = self.create_resume(profile_id, name)
         vid = self.commit_version(rid, sections, note="从画像自动生成 v1")

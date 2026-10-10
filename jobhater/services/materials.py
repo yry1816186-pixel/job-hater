@@ -36,6 +36,10 @@ from jobhater.services.resume import (
     NUMBER_RE,
     STRONG_CLAIM_WORDS,
     ResumeService,
+    master_education,
+    master_projects,
+    master_skills,
+    master_work,
 )
 from jobhater.services.storage import JsonFieldMap, new_id, now_iso, row_to_model
 
@@ -178,6 +182,163 @@ def _reorder(entries: list[_Entry], jd_text: str) -> list[tuple[_Entry, float]]:
     return scored
 
 
+def _reorder_provenance(work_scored, proj_scored, sections: dict) -> list[dict]:
+    """只重排 → 每条 bullet 的 provenance 记 reordering，evidence_ids 原样跟随。"""
+    prov: list[dict] = []
+    for i, (entry, _score) in enumerate(work_scored):
+        text = sections["work"][i]["summary"]
+        if text:
+            prov.append({"path": f"work[{i}].summary", "text": text,
+                         "evidence_ids": list(entry.evidence_ids), "rewrite_kind": "reordering"})
+    for i, (entry, _score) in enumerate(proj_scored):
+        desc = sections["projects"][i]["description"]
+        if desc:
+            prov.append({"path": f"projects[{i}].description", "text": desc,
+                         "evidence_ids": list(entry.evidence_ids), "rewrite_kind": "reordering"})
+    return prov
+
+
+def _cl_why_me(ctx) -> list[str]:
+    """「为什么是我」段：论据按 JD 相关度重排（与打招呼话术同策略），
+    最贴岗位的经历先说；末尾附 JD 命中技能行。"""
+    lines = _cl_experience_claims(ctx)
+    lines += _cl_project_claims(ctx)
+    jd_hit_skills = [s for s in ctx.skills if _jd_hits(ctx.jd_text, s.match_terms)][:4]
+    if jd_hit_skills:
+        lines.append(f"- 技能：{'、'.join(s.name for s in jd_hit_skills)}（均见于岗位 JD）")
+    return lines
+
+
+def _cl_experience_claims(ctx) -> list[str]:
+    return [
+        f"- {e.meta['employer']}｜{e.meta['title']}：{_first_clause(e.detail, 90)}"
+        + "".join(f" [ev:{i}]" for i in e.evidence_ids)
+        for e, _s in [
+            (e, s) for e, s in _reorder(ctx.claims, ctx.jd_text) if e.kind == "experience"
+        ][:3]
+    ]
+
+
+def _cl_project_claims(ctx) -> list[str]:
+    return [
+        f"- 项目「{p.name}」"
+        + (f"（{p.meta['role']}）" if p.meta.get("role") else "")
+        + f"：{_first_clause(p.detail, 90)}"
+        + "".join(f" [ev:{i}]" for i in p.evidence_ids)
+        for p, _s in [
+            (p, s) for p, s in _reorder(ctx.claims, ctx.jd_text) if p.kind == "project"
+        ][:2]
+    ]
+
+
+def _cl_why_company(ctx, job) -> list[str]:
+    """「为什么这家」段：JD keywords 与画像条目的真实交集回扣；
+    无交集时原文摘录 JD 要点（无正文则如实说明，不臆测）。"""
+    overlap: list[tuple[str, _Entry]] = []
+    for term in _jd_terms(job):
+        for e in ctx.claims:
+            if tp.hit_words(" ".join(e.fields), [term]):
+                overlap.append((term, e))
+                break
+    if overlap:
+        return [
+            f"- 岗位要求的「{term}」，对应我在「{e.name}」的经历"
+            + "".join(f" [ev:{i}]" for i in e.evidence_ids)
+            for term, e in overlap[:4]
+        ]
+    jd_lines = [ln.strip() for ln in (job.description or "").splitlines() if ln.strip()][:3]
+    if jd_lines:
+        return ["以下为岗位 JD 的原文要点（未经改写摘录）："] + [f"> {ln}" for ln in jd_lines]
+    return ["（该岗位暂无可摘录的 JD 正文——建议投递前进一步了解岗位方向，本信不作臆测。）"]
+
+
+def _greeting_claim(ctx) -> tuple[str, dict]:
+    """打招呼的经历子句：取 JD 相关度最高且有正文的首条画像条目。
+    返回 (子句文本, 来源键值对)；无可用条目时 ("", {})。"""
+    for entry, _score in _reorder(ctx.claims, ctx.jd_text):
+        if not entry.detail:
+            continue
+        excerpt = _first_clause(entry.detail, 40)
+        if entry.kind == "experience":
+            clause = f"我曾在{entry.meta['employer']}担任{entry.meta['title']}，{excerpt}。"
+        else:
+            clause = f"我做过「{entry.name}」：{excerpt}。"
+        return clause, {f"{entry.kind}_id": entry.id}
+    return "", {}
+
+
+def _deep_questions(ctx) -> list[dict]:
+    """项目深挖板块：只引用真实画像条目（anchors 带来源 id）。"""
+    deep: list[dict] = []
+    for entry, _score in _reorder(ctx.claims, ctx.jd_text)[:4]:
+        anchors = [{"kind": entry.kind, "id": entry.id, "name": entry.name}]
+        basis = "来自画像经历条目" if entry.kind == "experience" else "来自画像项目条目"
+        qs = [f"请具体介绍「{entry.name}」：你负责的部分、协作方式与最终产出是什么？"]
+        if entry.detail:
+            qs.append(f"你提到「{_first_clause(entry.detail, 36)}」——"
+                      "当时最大的难点是什么，如何解决的？")
+        qs.append(f"复盘「{entry.name}」：如果重来一次，哪个环节你会换一种做法？")
+        for q in qs:
+            deep.append({"question": q, "anchors": anchors, "basis": basis})
+    return deep
+
+
+def _tech_questions(ctx, matched: list) -> list[dict]:
+    """技术基础板块：JD 命中的画像技能各一题，附自评等级提示。"""
+    tech: list[dict] = []
+    for s in matched:
+        level = s.meta.get("level")
+        note = (f"画像自评 level={level}/5，请准备与自评一致的表述"
+                if level is not None else None)
+        tech.append({
+            "question": f"结合真实经历说明「{s.name}」：你在什么场景用过、解决过什么问题？",
+            "anchors": [{"kind": "skill", "id": s.id, "name": s.name}],
+            "note": note,
+        })
+    return tech
+
+
+def _iq_notes(ctx, matched: list) -> list[str]:
+    """题库的诚实降级说明（画像为空/技能无交集/keywords 缺失）。"""
+    notes: list[str] = []
+    if not ctx.has_content:
+        notes.append("画像为空：项目深挖与技术基础题无法生成（不编造条目），"
+                     "仅提供通用行为面题与基于 JD 关键词的反问建议。")
+    elif ctx.skills and not matched:
+        notes.append("画像技能无一出现在 JD 文本：技术基础题留空，缺口见反问与提升计划。")
+    if not _jd_terms(ctx.job):
+        notes.append("岗位未提供 keywords 结构化字段：反问/缺口信号有限，"
+                     "建议补全 JD 关键词后重新生成。")
+    return notes
+
+
+def _factcheck_claim_line(ln: str, evidence: dict[str, str]) -> list[dict]:
+    """单条主张行的校验（引用存在性/数字溯源/强主张与商业高风险词覆盖）。"""
+    loc = {"line": _clip(ln, 40)}
+    cites = CITE_RE.findall(ln)
+    bad = [c for c in cites if c not in evidence]
+    if bad:
+        return [{**loc, "type": "invalid_citation",
+                 "msg": f"引用了不存在的证据ID：{bad}"}]
+    cited = " ".join(evidence[c] for c in cites)
+    body = CITE_RE.sub("", ln)
+    nums = NUMBER_RE.findall(body)
+    if nums and not cites:
+        issues = [{**loc, "type": "missing_citation",
+                   "msg": f"包含数字 {nums} 但无证据引用"}]
+    else:
+        issues = [
+            {**loc, "type": "unverified_number",
+             "msg": f"数字「{num}」未在所引证据原文中出现"}
+            for num in nums if num not in cited
+        ]
+    for w in STRONG_CLAIM_WORDS + COMMERCIAL_RISK_WORDS:
+        if w in body and w not in cited:
+            issues.append({**loc, "type": "unverified_claim",
+                           "msg": f"表述「{w}」未在证据原文中出现"})
+    return issues
+
+
 class MaterialsService:
     """确定性材料生成：数据只来自画像与 JD，规则只重排/摘录/提问，不虚构。"""
 
@@ -285,63 +446,8 @@ class MaterialsService:
         work_scored = _reorder(ctx.experiences, jd)
         proj_scored = _reorder(ctx.projects, jd)
         skill_scored = _reorder(ctx.skills, jd)
-
-        exp_by_id = {e.id: e for e in self._ps.list_experiences(profile_id)}
-        prj_by_id = {p.id: p for p in self._ps.list_projects(profile_id)}
-        skl_by_id = {s.id: s for s in self._ps.list_skills(profile_id)}
-        sections: dict = {
-            "basics": {"name": ctx.display_name, "label": ctx.headline, "summary": ctx.summary},
-            "work": [
-                {
-                    "name": e.employer,
-                    "position": e.title,
-                    "startDate": e.start_date or "",
-                    "endDate": e.end_date or ("至今" if e.is_current else ""),
-                    "summary": e.description or "",
-                    "highlights": [],
-                    "evidence_ids": list(e.evidence_ids),
-                }
-                for e in (exp_by_id[entry.id] for entry, _ in work_scored)
-            ],
-            "education": [
-                {
-                    "school": e.school, "degree": e.degree or "", "major": e.major or "",
-                    "startDate": e.start_date or "", "endDate": e.end_date or "",
-                    "score": (f"GPA {e.gpa}" if e.gpa else "") + (f"（{e.gpa_note}）" if e.gpa_note else ""),
-                    "evidence_ids": list(e.evidence_ids),
-                }
-                for e in ctx.educations
-            ],
-            "projects": [
-                {
-                    "name": p.name, "role": p.role or "", "url": p.url or "",
-                    "startDate": p.start_date or "", "endDate": p.end_date or "",
-                    "description": p.description or "",
-                    "evidence_ids": list(p.evidence_ids),
-                }
-                for p in (prj_by_id[entry.id] for entry, _ in proj_scored)
-            ],
-            "skills": [
-                {"name": s.name, "level": s.level or 0, "keywords": list(s.aliases)}
-                for s in (skl_by_id[entry.id] for entry, _ in skill_scored)
-            ],
-            "awards": [
-                {"title": a["title"], "date": "", "evidence_ids": list(a["evidence_ids"])}
-                for a in ctx.awards
-            ],
-        }
-        # 只重排 → 每条 bullet 的 provenance 记 reordering，evidence_ids 原样跟随
-        prov: list[dict] = []
-        for i, (entry, _score) in enumerate(work_scored):
-            text = sections["work"][i]["summary"]
-            if text:
-                prov.append({"path": f"work[{i}].summary", "text": text,
-                             "evidence_ids": list(entry.evidence_ids), "rewrite_kind": "reordering"})
-        for i, (entry, _score) in enumerate(proj_scored):
-            desc = sections["projects"][i]["description"]
-            if desc:
-                prov.append({"path": f"projects[{i}].description", "text": desc,
-                             "evidence_ids": list(entry.evidence_ids), "rewrite_kind": "reordering"})
+        sections = self._job_sections(profile_id, ctx, work_scored, proj_scored, skill_scored)
+        prov = _reorder_provenance(work_scored, proj_scored, sections)
 
         name = f"岗位定制：{ctx.job.title} · {ctx.job.employer_name}"
         rid = self._rs.create_resume(profile_id, name, kind="job_specific", job_id=job_id)
@@ -362,6 +468,25 @@ class MaterialsService:
         }
 
     # ---------- 2. 求职信 ----------
+
+    def _job_sections(self, profile_id: str, ctx, work_scored, proj_scored,
+                      skill_scored) -> dict:
+        """岗位定制版 sections：条目字段映射复用 resume.master_*（单一映射真相源，
+        杜绝两处 dict 形状漂移），仅顺序按 JD 相关度重排。"""
+        exp_by_id = {e.id: e for e in self._ps.list_experiences(profile_id)}
+        prj_by_id = {p.id: p for p in self._ps.list_projects(profile_id)}
+        skl_by_id = {s.id: s for s in self._ps.list_skills(profile_id)}
+        return {
+            "basics": {"name": ctx.display_name, "label": ctx.headline, "summary": ctx.summary},
+            "work": master_work([exp_by_id[entry.id] for entry, _ in work_scored]),
+            "education": master_education(ctx.educations),
+            "projects": master_projects([prj_by_id[entry.id] for entry, _ in proj_scored]),
+            "skills": master_skills([skl_by_id[entry.id] for entry, _ in skill_scored]),
+            "awards": [
+                {"title": a["title"], "date": "", "evidence_ids": list(a["evidence_ids"])}
+                for a in ctx.awards
+            ],
+        }
 
     def build_cover_letter(self, profile_id: str, job_id: str) -> CoverLetter:
         """三段式求职信（为什么我/为什么这家/期待），写入 cover_letters 并返回模型。
@@ -384,44 +509,9 @@ class MaterialsService:
             f"# 求职信：{job.title}（{job.employer_name}）", "", "您好：", "",
             "**为什么是我**", "",
         ]
-        # 论据按 JD 相关度重排（与打招呼话术同策略）：最贴岗位的经历先说
-        for e, _score in [
-            (e, s) for e, s in _reorder(ctx.claims, ctx.jd_text)
-            if e.kind == "experience"
-        ][:3]:
-            anchors = "".join(f" [ev:{i}]" for i in e.evidence_ids)
-            excerpt = _first_clause(e.detail, 90)
-            lines.append(f"- {e.meta['employer']}｜{e.meta['title']}：{excerpt}{anchors}")
-        for p, _score in [
-            (p, s) for p, s in _reorder(ctx.claims, ctx.jd_text)
-            if p.kind == "project"
-        ][:2]:
-            anchors = "".join(f" [ev:{i}]" for i in p.evidence_ids)
-            role = f"（{p.meta['role']}）" if p.meta.get("role") else ""
-            excerpt = _first_clause(p.detail, 90)
-            lines.append(f"- 项目「{p.name}」{role}：{excerpt}{anchors}")
-        jd_hit_skills = [s for s in ctx.skills if _jd_hits(ctx.jd_text, s.match_terms)][:4]
-        if jd_hit_skills:
-            lines.append(f"- 技能：{'、'.join(s.name for s in jd_hit_skills)}（均见于岗位 JD）")
-
+        lines += _cl_why_me(ctx)
         lines += ["", "**为什么这家**", ""]
-        overlap: list[tuple[str, _Entry]] = []
-        for term in _jd_terms(job):
-            for e in ctx.claims:
-                if tp.hit_words(" ".join(e.fields), [term]):
-                    overlap.append((term, e))
-                    break
-        if overlap:
-            for term, e in overlap[:4]:
-                anchors = "".join(f" [ev:{i}]" for i in e.evidence_ids)
-                lines.append(f"- 岗位要求的「{term}」，对应我在「{e.name}」的经历{anchors}")
-        else:
-            jd_lines = [ln.strip() for ln in (job.description or "").splitlines() if ln.strip()][:3]
-            if jd_lines:
-                lines.append("以下为岗位 JD 的原文要点（未经改写摘录）：")
-                lines += [f"> {ln}" for ln in jd_lines]
-            else:
-                lines.append("（该岗位暂无可摘录的 JD 正文——建议投递前进一步了解岗位方向，本信不作臆测。）")
+        lines += _cl_why_company(ctx, job)
 
         signature = " ｜ ".join(
             x for x in (ctx.display_name, profile.email, profile.phone) if x
@@ -451,31 +541,10 @@ class MaterialsService:
         """求职信的确定性自检（简历 factcheck 同规则族的轻量版）：只校验主张行
         （"- " 开头）；JD 摘录行（"> "）与标题/结尾不参与。规则：引用必须存在、
         数字必须溯源到所引证据原文、强主张与商业高风险词必须被证据覆盖。"""
-        issues: list[dict] = []
         claim_lines = [ln for ln in text.splitlines() if ln.startswith("- ")]
+        issues: list[dict] = []
         for ln in claim_lines:
-            loc = {"line": _clip(ln, 40)}
-            cites = CITE_RE.findall(ln)
-            bad = [c for c in cites if c not in evidence]
-            if bad:
-                issues.append({**loc, "type": "invalid_citation",
-                               "msg": f"引用了不存在的证据ID：{bad}"})
-                continue
-            cited = " ".join(evidence[c] for c in cites)
-            body = CITE_RE.sub("", ln)
-            nums = NUMBER_RE.findall(body)
-            if nums and not cites:
-                issues.append({**loc, "type": "missing_citation",
-                               "msg": f"包含数字 {nums} 但无证据引用"})
-            else:
-                for num in nums:
-                    if num not in cited:
-                        issues.append({**loc, "type": "unverified_number",
-                                       "msg": f"数字「{num}」未在所引证据原文中出现"})
-            for w in STRONG_CLAIM_WORDS + COMMERCIAL_RISK_WORDS:
-                if w in body and w not in cited:
-                    issues.append({**loc, "type": "unverified_claim",
-                                   "msg": f"表述「{w}」未在证据原文中出现"})
+            issues.extend(_factcheck_claim_line(ln, evidence))
         return {"passed": not issues, "lines_checked": len(claim_lines),
                 "issues": issues, "checked_at": now_iso()}
 
@@ -498,19 +567,8 @@ class MaterialsService:
             if ctx.headline else f"我是{ctx.display_name}。"
         )
 
-        claim_clause = ""
-        for entry, _score in _reorder(ctx.claims, ctx.jd_text):
-            if not entry.detail:
-                continue
-            excerpt = _first_clause(entry.detail, 40)
-            if entry.kind == "experience":
-                claim_clause = (
-                    f"我曾在{entry.meta['employer']}担任{entry.meta['title']}，{excerpt}。"
-                )
-            else:
-                claim_clause = f"我做过「{entry.name}」：{excerpt}。"
-            sources[f"{entry.kind}_id"] = entry.id
-            break
+        claim_clause, claim_sources = _greeting_claim(ctx)
+        sources.update(claim_sources)
 
         matched = [s for s in ctx.skills if _jd_hits(ctx.jd_text, s.match_terms)][:4]
         skill_clause = ""
@@ -532,28 +590,7 @@ class MaterialsService:
         """四板块题库。防编造约束：题目只能引用真实画像条目（anchors 带来源 id）；
         画像为空时项目/技术板块留空并说明，仅保留通用行为面题与 JD 缺口反问。"""
         ctx = self._load_context(profile_id, job_id)
-        deep: list[dict] = []
-        for entry, _score in _reorder(ctx.claims, ctx.jd_text)[:4]:
-            anchors = [{"kind": entry.kind, "id": entry.id, "name": entry.name}]
-            basis = "来自画像经历条目" if entry.kind == "experience" else "来自画像项目条目"
-            qs = [f"请具体介绍「{entry.name}」：你负责的部分、协作方式与最终产出是什么？"]
-            if entry.detail:
-                qs.append(f"你提到「{_first_clause(entry.detail, 36)}」——"
-                          "当时最大的难点是什么，如何解决的？")
-            qs.append(f"复盘「{entry.name}」：如果重来一次，哪个环节你会换一种做法？")
-            for q in qs:
-                deep.append({"question": q, "anchors": anchors, "basis": basis})
         matched = [s for s in ctx.skills if _jd_hits(ctx.jd_text, s.match_terms)][:6]
-        tech: list[dict] = []
-        for s in matched:
-            level = s.meta.get("level")
-            note = (f"画像自评 level={level}/5，请准备与自评一致的表述"
-                    if level is not None else None)
-            tech.append({
-                "question": f"结合真实经历说明「{s.name}」：你在什么场景用过、解决过什么问题？",
-                "anchors": [{"kind": "skill", "id": s.id, "name": s.name}],
-                "note": note,
-            })
         behavioral = [
             {"question": q, "anchors": [], "basis": "通用行为面题（STAR 结构），不依赖画像条目"}
             for q in _BEHAVIORAL_QUESTIONS
@@ -567,25 +604,16 @@ class MaterialsService:
             }
             for name, _occ in gaps[:4]
         ]
-        notes: list[str] = []
-        if not ctx.has_content:
-            notes.append("画像为空：项目深挖与技术基础题无法生成（不编造条目），"
-                         "仅提供通用行为面题与基于 JD 关键词的反问建议。")
-        elif ctx.skills and not matched:
-            notes.append("画像技能无一出现在 JD 文本：技术基础题留空，缺口见反问与提升计划。")
-        if not _jd_terms(ctx.job):
-            notes.append("岗位未提供 keywords 结构化字段：反问/缺口信号有限，"
-                         "建议补全 JD 关键词后重新生成。")
         return {
             "profile_id": profile_id,
             "job_id": job_id,
             "sections": {
-                "project_deep_dive": deep,
-                "technical_basics": tech,
+                "project_deep_dive": _deep_questions(ctx),
+                "technical_basics": _tech_questions(ctx, matched),
                 "behavioral": behavioral,
                 "reverse_questions": reverse,
             },
-            "notes": notes,
+            "notes": _iq_notes(ctx, matched),
         }
 
     # ---------- 5. 技能提升计划 ----------
