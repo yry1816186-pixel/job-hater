@@ -225,6 +225,22 @@ def extract_kind(text: str) -> str:
     return best if scores[best] > 0 else "unknown"
 
 
+def _assemble_hit(company, title, cities, cohort, kind, edu_m, salary_m, deadline_m,
+                  apply_method) -> RecruitHit:
+    """字段抽取结果 → RecruitHit（正则命中转字段值，未命中为 None）。"""
+    hit = RecruitHit()
+    hit.company = company
+    hit.title = title
+    hit.cities = cities[:5]
+    hit.education = edu_m.group(1) if edu_m else None
+    hit.cohort = cohort
+    hit.kind = kind
+    hit.deadline = deadline_m.group(1) if deadline_m else None
+    hit.salary = salary_m.group(1).strip() if salary_m else None
+    hit.apply_method = apply_method
+    return hit
+
+
 def _passes_entry_gate(text: str, title: str | None, intent_hits: list[str]) -> bool:
     """入口门槛：意图词命中，或「岗位词 + 结构化字段（薪资/学历/联系方式）」的社招式 JD。"""
     if intent_hits or "招" in text:
@@ -257,9 +273,9 @@ def _structure_bonus(text: str) -> bool:
     )
 
 
-def _positive_score(hit, text, intent_hits, company, company_src, title, title_src,
-                    cohort, fresh, kind, cities) -> tuple[float, list[str]]:
-    """置信度正向加权（透明可审计：每一分都有证据行）。"""
+def _identity_score(intent_hits, company, company_src, title, title_src,
+                    cohort, fresh, kind) -> tuple[float, list[str]]:
+    """身份/意图类正向证据计分。"""
     score = 0.0
     ev: list[str] = []
     if intent_hits:
@@ -280,6 +296,13 @@ def _positive_score(hit, text, intent_hits, company, company_src, title, title_s
     if kind != "unknown":
         score += 0.10
         ev.append(f"类型={kind}")
+    return score, ev
+
+
+def _detail_score(hit, text, cities) -> tuple[float, list[str]]:
+    """细节字段类正向证据计分（薪资/城市/学历/投递方式/截止/结构）。"""
+    score = 0.0
+    ev: list[str] = []
     if hit.salary:
         score += 0.08
         ev.append(f"薪资={hit.salary}")
@@ -348,25 +371,19 @@ def analyze(text: str, sender_name: str | None = None, talker_name: str | None =
     salary_m = LABEL_SALARY_RE.search(text)
     deadline_m = DEADLINE_RE.search(text)
 
-    hit = RecruitHit()
-    hit.company = company
-    hit.title = title
-    hit.cities = cities[:5]
-    hit.education = edu.group(1) if edu else None
-    hit.cohort = cohort
-    hit.kind = kind
-    hit.deadline = deadline_m.group(1) if deadline_m else None
-    hit.salary = salary_m.group(1).strip() if salary_m else None
-    hit.apply_method = _apply_method_of(
-        EMAIL_RE.search(text), URL_RE.search(text),
-        PHONE_RE.search(text), REFERRAL_CODE_RE.search(text),
+    hit = _assemble_hit(
+        company, title, cities, cohort, kind, edu, salary_m, deadline_m,
+        _apply_method_of(
+            EMAIL_RE.search(text), URL_RE.search(text),
+            PHONE_RE.search(text), REFERRAL_CODE_RE.search(text),
+        ),
     )
 
-    score, ev = _positive_score(
-        hit, text, intent_hits, company, company_src, title, title_src,
-        cohort, fresh, kind, cities,
-    )
-    score, ev = _apply_penalties(hit, score, ev, seeker_hits, is_edu_admission, edu_adm_hits)
+    s1, ev1 = _identity_score(intent_hits, company, company_src, title, title_src,
+                              cohort, fresh, kind)
+    s2, ev2 = _detail_score(hit, text, cities)
+    score, ev = _apply_penalties(hit, s1 + s2, ev1 + ev2,
+                                 seeker_hits, is_edu_admission, edu_adm_hits)
 
     hit.confidence = max(0.0, min(1.0, score))
     hit.evidence = ev
