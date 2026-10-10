@@ -8,6 +8,20 @@ services:
     volumes:
       - jobhater-data:/data
     restart: unless-stopped
+    # 探活用容器内 python stdlib（python:3.12-slim 无 curl）；
+    # /api/health 深度检查（DB 连通/迁移完整性/数据目录可写）任一失败返回 503 → 探活失败
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request as u,sys; sys.exit(0 if u.urlopen('http://127.0.0.1:8787/api/health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 volumes:
   jobhater-data:
