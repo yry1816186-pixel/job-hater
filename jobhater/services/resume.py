@@ -34,6 +34,416 @@ class ResumeError(ValueError):
     pass
 
 
+def _master_work(experiences: list) -> list[dict]:
+    return [
+        {
+            "name": e.employer,
+            "position": e.title,
+            "startDate": e.start_date or "",
+            "endDate": e.end_date or ("至今" if e.is_current else ""),
+            "summary": e.description or "",
+            "highlights": [],
+            "evidence_ids": list(e.evidence_ids),
+        }
+        for e in experiences
+    ]
+
+
+def _master_education(educations: list) -> list[dict]:
+    return [
+        {
+            "school": e.school, "degree": e.degree or "", "major": e.major or "",
+            "startDate": e.start_date or "", "endDate": e.end_date or "",
+            "score": (f"GPA {e.gpa}" if e.gpa else "") + (f"（{e.gpa_note}）" if e.gpa_note else ""),
+            "evidence_ids": list(e.evidence_ids),
+        }
+        for e in educations
+    ]
+
+
+def _master_projects(projects: list) -> list[dict]:
+    return [
+        {
+            "name": p.name, "role": p.role or "", "url": p.url or "",
+            "startDate": p.start_date or "", "endDate": p.end_date or "",
+            "description": p.description or "",
+            "evidence_ids": list(p.evidence_ids),
+        }
+        for p in projects
+    ]
+
+
+def _master_skills(skills: list) -> list[dict]:
+    return [
+        {"name": s.name, "level": s.level or 0, "keywords": list(s.aliases)}
+        for s in skills
+    ]
+
+
+def _master_awards(awards: list) -> list[dict]:
+    return [
+        {"title": ev.normalized_fact or ev.original_text[:60],
+         "date": "", "evidence_ids": [ev.id]}
+        for ev in awards if ev.fact_type and ev.fact_type.value == "award"
+    ]
+
+
+def _work_bullets(work: list, out: list) -> None:
+    for i, w in enumerate(work):
+        ev = list(w.get("evidence_ids") or [])
+        if w.get("summary"):
+            out.append((f"work[{i}].summary", str(w["summary"]), ev))
+        for j, h in enumerate(w.get("highlights") or []):
+            out.append((f"work[{i}].highlights[{j}]", str(h), ev))
+
+
+def _entry_bullets(entries: list, section: str, field: str, out: list) -> None:
+    for i, e in enumerate(entries):
+        if e.get(field):
+            out.append((f"{section}[{i}].{field}", str(e[field]),
+                        list(e.get("evidence_ids") or [])))
+
+
+def _bullet_issues(path: str, text: str, item_evidence: list, prov: dict | None,
+                   evidence: dict[str, str]) -> list[dict]:
+    """单条 bullet 的真实性校验（引用/溯源/数字/强主张/商业风险）。"""
+    cites = CITE_RE.findall(text)
+    inline_ev = list(item_evidence) + (prov.get("evidence_ids", []) if prov else [])
+    if not (cites or inline_ev):
+        return [{"path": path, "type": "missing_citation",
+                 "msg": "条目无证据引用——所有经历条目必须可溯源"}]
+    bad = [c for c in cites + inline_ev if c not in evidence]
+    if bad:
+        return [{"path": path, "type": "invalid_citation",
+                 "msg": f"引用了不存在的证据ID：{bad}"}]
+    issues: list[dict] = []
+    if prov and prov.get("rewrite_kind") == "unsupported":
+        issues.append({"path": path, "type": "unsupported_claim",
+                       "msg": "改写类别为 unsupported（AI 新增无证据主张）——禁止入终稿"})
+    cited_text = " ".join(evidence.get(c, "") for c in cites + inline_ev)
+    issues.extend(_unverified_issues(path, CITE_RE.sub("", text), cited_text))
+    return issues
+
+
+def _unverified_issues(path: str, body: str, cited_text: str) -> list[dict]:
+    """数字/强主张/高风险表述逐词核验：出现在正文但不在所引证据原文中的即报 issue。"""
+    issues: list[dict] = []
+    for num in NUMBER_RE.findall(body):
+        if num not in cited_text:
+            issues.append({"path": path, "type": "unverified_number",
+                           "msg": f"数字「{num}」未在所引证据原文中出现"})
+    for w in STRONG_CLAIM_WORDS:
+        if w in body and w not in cited_text:
+            issues.append({"path": path, "type": "unverified_claim",
+                           "msg": f"强主张「{w}」未在证据原文中出现"})
+    for w in COMMERCIAL_RISK_WORDS:
+        if w in body and w not in cited_text:
+            issues.append({"path": path, "type": "commercial_risk",
+                           "msg": f"高风险表述「{w}」未在证据原文中出现（学生材料需终审）"})
+    return issues
+
+
+def _md_work(work: list | None) -> list[str]:
+    """工作经历分节（Markdown）。summary 可能含多行（迁移合并/用户粘贴的完整段落）
+    → 逐行成 bullet，与 highlights 同形。"""
+    if not work:
+        return []
+    lines = ["## 工作与实习经历"]
+    for w in work:
+        dates = f'{w.get("startDate", "")} – {w.get("endDate", "")}'.strip(" –")
+        lines.append(f"### {w.get('position', '')} · {w.get('name', '')}　{dates}")
+        for ln in str(w.get("summary") or "").splitlines():
+            if ln.strip():
+                lines.append(f"- {strip_citations(ln)}")
+        for h in w.get("highlights") or []:
+            lines.append(f"- {strip_citations(h)}")
+        lines.append("")
+    return lines
+
+
+def _md_projects(projects: list | None) -> list[str]:
+    if not projects:
+        return []
+    lines = ["## 项目经历"]
+    for p in projects:
+        lines.append(f"### {p.get('name', '')}" + (f"（{p['role']}）" if p.get("role") else ""))
+        for ln in str(p.get("description") or "").splitlines():
+            if ln.strip():
+                lines.append(f"- {strip_citations(ln)}")
+        lines.append("")
+    return lines
+
+
+def _md_education(education: list | None) -> list[str]:
+    if not education:
+        return []
+    lines = ["## 教育背景"]
+    for e in education:
+        lines.append(
+            f"- {e.get('school', '')}　{e.get('degree', '')}　{e.get('major', '')}"
+            + (f"　{e['score']}" if e.get("score") else "")
+        )
+    lines.append("")
+    return lines
+
+
+def _md_awards(awards: list | None) -> list[str]:
+    if not awards:
+        return []
+    lines = ["## 荣誉奖项"]
+    for a in awards:
+        lines.append(f"- {a.get('title', '')}" + (f"　{a['date']}" if a.get("date") else ""))
+    return lines
+
+
+def _html_skills(skills: list) -> str:
+    return "<p class='skills'>" + "、".join(_esc(sk.get("name", "")) for sk in skills) + "</p>"
+
+
+def _html_awards(awards: list) -> str:
+    return "<ul>" + "".join(
+        f"<li>{_esc(a.get('title', ''))}" + (f"　{_esc(a['date'])}" if a.get("date") else "") + "</li>"
+        for a in awards
+    ) + "</ul>"
+
+
+def _html_work(work: list) -> list[str]:
+    """工作经历分节（HTML）。summary 可能含多行（迁移合并/粘贴段落）
+    → 与 highlights 同样逐行成列表项。"""
+    blocks: list[str] = []
+    for w in work:
+        dates = f'{_esc(w.get("startDate", ""))} – {_esc(w.get("endDate", ""))}'
+        blocks.append(
+            f"<div class='item'><div class='item-head'>"
+            f"<span class='item-title'>{_esc(w.get('position', ''))}</span>"
+            f"<span class='item-sub'>{_esc(w.get('name', ''))}</span>"
+            f"<span class='item-date'>{dates}</span></div>"
+            + "".join(
+                f"<li>{_esc(strip_citations(ln))}</li>"
+                for ln in str(w.get("summary") or "").splitlines() if ln.strip()
+            )
+            + "".join(f"<li>{_esc(strip_citations(x))}</li>" for x in (w.get("highlights") or []))
+            + "</div>"
+        )
+    return blocks
+
+
+def _html_projects(projects: list) -> list[str]:
+    blocks: list[str] = []
+    for p in projects:
+        blocks.append(
+            f"<div class='item'><div class='item-head'>"
+            f"<span class='item-title'>{_esc(p.get('name', ''))}</span>"
+            f"<span class='item-sub'>{_esc(p.get('role', ''))}</span></div>"
+            + "".join(
+                f"<li>{_esc(strip_citations(ln))}</li>"
+                for ln in str(p.get("description") or "").splitlines() if ln.strip()
+            )
+            + "</div>"
+        )
+    return blocks
+
+
+def _html_education(education: list) -> list[str]:
+    blocks: list[str] = []
+    for e in education:
+        blocks.append(
+            f"<div class='item'><div class='item-head'>"
+            f"<span class='item-title'>{_esc(e.get('school', ''))}</span>"
+            f"<span class='item-sub'>{_esc(e.get('degree', ''))} {_esc(e.get('major', ''))}</span>"
+            f"<span class='item-date'>{_esc(e.get('startDate', ''))} – {_esc(e.get('endDate', ''))}</span></div>"
+            + (f"<p>{_esc(e['score'])}</p>" if e.get("score") else "")
+            + "</div>"
+        )
+    return blocks
+
+
+def _jr_work(work: list) -> list[dict]:
+    return [
+        {
+            "name": w.get("name", ""),
+            "position": w.get("position", ""),
+            "startDate": w.get("startDate", "") or "",
+            "endDate": w.get("endDate", "") or "",
+            "summary": strip_citations(w.get("summary", "") or ""),
+            "highlights": [strip_citations(h) for h in (w.get("highlights") or [])],
+            "_evidence_ids": list(w.get("evidence_ids") or []),
+        }
+        for w in work
+    ]
+
+
+def _jr_education(education: list) -> list[dict]:
+    # 教育：官方键 institution/area/studyType；内部叫 school/major/degree
+    return [
+        {
+            "institution": e.get("school", ""),
+            "area": e.get("major", "") or "",
+            "studyType": e.get("degree", "") or "",
+            "startDate": e.get("startDate", "") or "",
+            "endDate": e.get("endDate", "") or "",
+            "score": e.get("score", "") or "",
+        }
+        for e in education
+    ]
+
+
+def _jr_projects(projects: list) -> list[dict]:
+    return [
+        {
+            "name": p.get("name", ""),
+            "role": p.get("role", "") or "",
+            "url": p.get("url", "") or "",
+            "description": strip_citations(p.get("description", "") or ""),
+            "startDate": p.get("startDate", "") or "",
+            "endDate": p.get("endDate", "") or "",
+            "_evidence_ids": list(p.get("evidence_ids") or []),
+        }
+        for p in projects
+    ]
+
+
+def _jr_skills(skills: list) -> list[dict]:
+    return [
+        {"name": k.get("name", ""), "level": str(k.get("level", "")),
+         "keywords": list(k.get("keywords") or [])}
+        for k in skills
+    ]
+
+
+def _jr_awards(awards: list) -> list[dict]:
+    return [
+        {"title": a.get("title", ""), "date": a.get("date", "") or "",
+         "_evidence_ids": list(a.get("evidence_ids") or [])}
+        for a in awards
+    ]
+
+
+def _d(v: str | None) -> str | None:
+    """导入字段的空值归一：空白串 → None。"""
+    s = str(v or "").strip()
+    return s or None
+
+
+def _import_skills(ps, profile_id: str, skills: list, counts: dict) -> None:
+    existing = {s.name for s in ps.list_skills(profile_id)}
+    for sk in skills:
+        name = _d(sk.get("name"))
+        if not name or name in existing:
+            continue
+        ps.add_skill(
+            profile_id, name=name,
+            aliases=[str(k) for k in (sk.get("keywords") or []) if str(k).strip() and str(k) != name],
+        )
+        existing.add(name)
+        counts["skills"] += 1
+
+
+def _import_experiences(ps, profile_id: str, work: list, counts: dict) -> None:
+    existing = {(e.employer, e.title) for e in ps.list_experiences(profile_id)}
+    for w in work:
+        employer, title = _d(w.get("name")), _d(w.get("position"))
+        if not employer or not title or (employer, title) in existing:
+            continue
+        ps.add_experience(
+            profile_id, employer=employer, title=title,
+            start_date=_d(w.get("startDate")), end_date=_d(w.get("endDate")),
+            description=_d(w.get("summary")) or None,
+            is_current=str(w.get("endDate") or "").strip() in ("", "至今", "Present", "present"),
+        )
+        existing.add((employer, title))
+        counts["experiences"] += 1
+
+
+def _import_educations(ps, profile_id: str, education: list, counts: dict) -> None:
+    existing = {e.school for e in ps.list_educations(profile_id)}
+    for e in education:
+        school = _d(e.get("institution") or e.get("school"))
+        if not school or school in existing:
+            continue
+        ps.add_education(
+            profile_id, school=school,
+            degree=_d(e.get("studyType") or e.get("degree")),
+            major=_d(e.get("area") or e.get("major")),
+            start_date=_d(e.get("startDate")), end_date=_d(e.get("endDate")),
+        )
+        existing.add(school)
+        counts["educations"] += 1
+
+
+def _import_projects(ps, profile_id: str, projects: list, counts: dict) -> None:
+    existing = {p.name for p in ps.list_projects(profile_id)}
+    for p in projects:
+        name = _d(p.get("name"))
+        if not name or name in existing:
+            continue
+        ps.add_project(
+            profile_id, name=name, role=_d(p.get("role")),
+            url=_d(p.get("url")), description=_d(p.get("description")) or None,
+        )
+        existing.add(name)
+        counts["projects"] += 1
+
+
+def _fill_headline(ps, profile_id: str, basics: dict, counts: dict) -> None:
+    profile = ps.get_profile(profile_id)
+    if profile.headline:
+        return
+    label = _d(basics.get("label")) or _d(basics.get("summary"))
+    if label:
+        ps.update_profile_headline(profile_id, label[:120])
+        counts["headline_filled"] = 1
+
+
+def _export_pdf(svc: ResumeService, out_dir: Path, base: str, version_id: str,
+                template: str) -> Path:
+    """PDF 导出（playwright 可选依赖）；缺失时先落可打印 HTML 再如实报错。"""
+    html_path = out_dir / f"{base}.html"
+    html_path.write_text(svc.render_html(version_id, template=template), encoding="utf-8")
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        raise ResumeError(
+            "PDF 导出需要 playwright（可选依赖）：pip install jobhater[pdf] 并执行 "
+            "playwright install chromium。已生成可打印 HTML 作为降级："
+            f"{html_path}（浏览器打开 → 打印 → 另存为 PDF）"
+        ) from e
+    pdf_path = out_dir / f"{base}.pdf"
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.goto(html_path.as_uri())
+        page.pdf(path=str(pdf_path), format="A4",
+                 margin={"top": "14mm", "bottom": "14mm", "left": "12mm", "right": "12mm"})
+        browser.close()
+    return pdf_path
+
+
+def _export_docx(svc: ResumeService, out_dir: Path, base: str, version_id: str) -> Path:
+    """DOCX 导出（python-docx 可选依赖）；缺失时如实报错。"""
+    try:
+        import docx
+    except ImportError as e:
+        raise ResumeError(
+            "DOCX 导出需要 python-docx（可选依赖）：pip install jobhater[docx]"
+        ) from e
+    p = out_dir / f"{base}.docx"
+    doc = docx.Document()
+    for line in svc.render_markdown(version_id).splitlines():
+        if line.startswith("# "):
+            doc.add_heading(line[2:], level=0)
+        elif line.startswith("## "):
+            doc.add_heading(line[3:], level=1)
+        elif line.startswith("### "):
+            doc.add_heading(line[4:], level=2)
+        elif line.startswith("- "):
+            doc.add_paragraph(line[2:], style="List Bullet")
+        elif line.strip():
+            doc.add_paragraph(line)
+    doc.save(str(p))
+    return p
+
+
 class ResumeService:
     def __init__(self, con: sqlite3.Connection) -> None:
         self.con = con
@@ -58,12 +468,6 @@ class ResumeService:
         profile = ps.get_profile(profile_id)
         if profile is None:
             raise ResumeError(f"画像不存在: {profile_id}")
-        educations = ps.list_educations(profile_id)
-        experiences = ps.list_experiences(profile_id)
-        projects = ps.list_projects(profile_id)
-        skills = ps.list_skills(profile_id)
-        awards = ps.list_evidence(profile_id, only_confirmed=True)
-
         sections: dict = {
             "basics": {
                 "name": profile.display_name,
@@ -72,45 +476,11 @@ class ResumeService:
                 "phone": profile.phone or "",
                 "email": profile.email or "",
             },
-            "work": [
-                {
-                    "name": e.employer,
-                    "position": e.title,
-                    "startDate": e.start_date or "",
-                    "endDate": e.end_date or ("至今" if e.is_current else ""),
-                    "summary": e.description or "",
-                    "highlights": [],
-                    "evidence_ids": list(e.evidence_ids),
-                }
-                for e in experiences
-            ],
-            "education": [
-                {
-                    "school": e.school, "degree": e.degree or "", "major": e.major or "",
-                    "startDate": e.start_date or "", "endDate": e.end_date or "",
-                    "score": (f"GPA {e.gpa}" if e.gpa else "") + (f"（{e.gpa_note}）" if e.gpa_note else ""),
-                    "evidence_ids": list(e.evidence_ids),
-                }
-                for e in educations
-            ],
-            "projects": [
-                {
-                    "name": p.name, "role": p.role or "", "url": p.url or "",
-                    "startDate": p.start_date or "", "endDate": p.end_date or "",
-                    "description": p.description or "",
-                    "evidence_ids": list(p.evidence_ids),
-                }
-                for p in projects
-            ],
-            "skills": [
-                {"name": s.name, "level": s.level or 0, "keywords": list(s.aliases)}
-                for s in skills
-            ],
-            "awards": [
-                {"title": ev.normalized_fact or ev.original_text[:60],
-                 "date": "", "evidence_ids": [ev.id]}
-                for ev in awards if ev.fact_type and ev.fact_type.value == "award"
-            ],
+            "work": _master_work(ps.list_experiences(profile_id)),
+            "education": _master_education(ps.list_educations(profile_id)),
+            "projects": _master_projects(ps.list_projects(profile_id)),
+            "skills": _master_skills(ps.list_skills(profile_id)),
+            "awards": _master_awards(ps.list_evidence(profile_id, only_confirmed=True)),
         }
         rid = self.create_resume(profile_id, name)
         vid = self.commit_version(rid, sections, note="从画像自动生成 v1")
@@ -199,38 +569,10 @@ class ResumeService:
         bullets = self._extract_bullets(version["sections"])
         prov_by_text = {b["text"]: b for b in version["bullets_provenance"]}
         issues: list[dict] = []
-
         for path, text, item_evidence in bullets:
-            prov = prov_by_text.get(text)
-            cites = CITE_RE.findall(text)
-            inline_ev = list(item_evidence) + (prov.get("evidence_ids", []) if prov else [])
-            cited_text = " ".join(evidence.get(c, "") for c in cites + inline_ev)
-
-            if not (cites or inline_ev):
-                issues.append({"path": path, "type": "missing_citation",
-                               "msg": "条目无证据引用——所有经历条目必须可溯源"})
-                continue
-            bad = [c for c in cites + inline_ev if c not in evidence]
-            if bad:
-                issues.append({"path": path, "type": "invalid_citation",
-                               "msg": f"引用了不存在的证据ID：{bad}"})
-                continue
-            if prov and prov.get("rewrite_kind") == "unsupported":
-                issues.append({"path": path, "type": "unsupported_claim",
-                               "msg": "改写类别为 unsupported（AI 新增无证据主张）——禁止入终稿"})
-            body = CITE_RE.sub("", text)
-            for num in NUMBER_RE.findall(body):
-                if num not in cited_text:
-                    issues.append({"path": path, "type": "unverified_number",
-                                   "msg": f"数字「{num}」未在所引证据原文中出现"})
-            for w in STRONG_CLAIM_WORDS:
-                if w in body and w not in cited_text:
-                    issues.append({"path": path, "type": "unverified_claim",
-                                   "msg": f"强主张「{w}」未在证据原文中出现"})
-            for w in COMMERCIAL_RISK_WORDS:
-                if w in body and w not in cited_text:
-                    issues.append({"path": path, "type": "commercial_risk",
-                                   "msg": f"高风险表述「{w}」未在证据原文中出现（学生材料需终审）"})
+            issues.extend(
+                _bullet_issues(path, text, item_evidence, prov_by_text.get(text), evidence)
+            )
         report = {"passed": not issues, "bullets_checked": len(bullets),
                   "issues": issues, "checked_at": now_iso()}
         with transaction(self.con):
@@ -264,24 +606,10 @@ class ResumeService:
         """(路径, 文本, 条目级证据ID)：work/projects 的 summary 与 highlights、
         education 的 score、awards 的 title。条目自带的 evidence_ids 视为内联引用。"""
         out: list[tuple[str, str, list[str]]] = []
-        for i, w in enumerate(sections.get("work") or []):
-            ev = list(w.get("evidence_ids") or [])
-            if w.get("summary"):
-                out.append((f"work[{i}].summary", str(w["summary"]), ev))
-            for j, h in enumerate(w.get("highlights") or []):
-                out.append((f"work[{i}].highlights[{j}]", str(h), ev))
-        for i, p in enumerate(sections.get("projects") or []):
-            if p.get("description"):
-                out.append((f"projects[{i}].description", str(p["description"]),
-                            list(p.get("evidence_ids") or [])))
-        for i, e in enumerate(sections.get("education") or []):
-            if e.get("score"):
-                out.append((f"education[{i}].score", str(e["score"]),
-                            list(e.get("evidence_ids") or [])))
-        for i, a in enumerate(sections.get("awards") or []):
-            if a.get("title"):
-                out.append((f"awards[{i}].title", str(a["title"]),
-                            list(a.get("evidence_ids") or [])))
+        _work_bullets(sections.get("work") or [], out)
+        _entry_bullets(sections.get("projects") or [], "projects", "description", out)
+        _entry_bullets(sections.get("education") or [], "education", "score", out)
+        _entry_bullets(sections.get("awards") or [], "awards", "title", out)
         return out
 
     # ---------- 版本对比 ----------
@@ -315,42 +643,14 @@ class ResumeService:
         lines.append("")
         if b.get("summary"):
             lines += [strip_citations(b["summary"]), ""]
-        if s.get("work"):
-            lines.append("## 工作与实习经历")
-            for w in s["work"]:
-                dates = f'{w.get("startDate", "")} – {w.get("endDate", "")}'.strip(" –")
-                lines.append(f"### {w.get('position', '')} · {w.get('name', '')}　{dates}")
-                # summary 可能含多行（迁移合并/用户粘贴的完整段落）→ 逐行成 bullet，与 highlights 同形
-                for ln in str(w.get("summary") or "").splitlines():
-                    if ln.strip():
-                        lines.append(f"- {strip_citations(ln)}")
-                for h in w.get("highlights") or []:
-                    lines.append(f"- {strip_citations(h)}")
-                lines.append("")
-        if s.get("projects"):
-            lines.append("## 项目经历")
-            for p in s["projects"]:
-                lines.append(f"### {p.get('name', '')}" + (f"（{p['role']}）" if p.get("role") else ""))
-                for ln in str(p.get("description") or "").splitlines():
-                    if ln.strip():
-                        lines.append(f"- {strip_citations(ln)}")
-                lines.append("")
-        if s.get("education"):
-            lines.append("## 教育背景")
-            for e in s["education"]:
-                lines.append(
-                    f"- {e.get('school', '')}　{e.get('degree', '')}　{e.get('major', '')}"
-                    + (f"　{e['score']}" if e.get("score") else "")
-                )
-            lines.append("")
+        lines += _md_work(s.get("work"))
+        lines += _md_projects(s.get("projects"))
+        lines += _md_education(s.get("education"))
         if s.get("skills"):
             lines.append("## 技能")
             lines.append("、".join(sk.get("name", "") for sk in s["skills"]))
             lines.append("")
-        if s.get("awards"):
-            lines.append("## 荣誉奖项")
-            for a in s["awards"]:
-                lines.append(f"- {a.get('title', '')}" + (f"　{a['date']}" if a.get("date") else ""))
+        lines += _md_awards(s.get("awards"))
         return "\n".join(lines).strip() + "\n"
 
     def render_html(self, version_id: str, *, template: str = "classic") -> str:
@@ -366,58 +666,19 @@ class ResumeService:
             md_blocks.append(f"<p class='summary'>{_esc(strip_citations(b['summary']))}</p>")
         if s.get("work"):
             h2("工作与实习经历")
-            for w in s["work"]:
-                dates = f'{_esc(w.get("startDate", ""))} – {_esc(w.get("endDate", ""))}'
-                md_blocks.append(
-                    f"<div class='item'><div class='item-head'>"
-                    f"<span class='item-title'>{_esc(w.get('position', ''))}</span>"
-                    f"<span class='item-sub'>{_esc(w.get('name', ''))}</span>"
-                    f"<span class='item-date'>{dates}</span></div>"
-                    # summary 可能含多行（迁移合并/粘贴段落）→ 与 highlights 同样逐行成列表项
-                    + "".join(
-                        f"<li>{_esc(strip_citations(ln))}</li>"
-                        for ln in str(w.get("summary") or "").splitlines() if ln.strip()
-                    )
-                    + "".join(f"<li>{_esc(strip_citations(x))}</li>" for x in (w.get("highlights") or []))
-                    + "</div>"
-                )
+            md_blocks.extend(_html_work(s["work"]))
         if s.get("projects"):
             h2("项目经历")
-            for p in s["projects"]:
-                md_blocks.append(
-                    f"<div class='item'><div class='item-head'>"
-                    f"<span class='item-title'>{_esc(p.get('name', ''))}</span>"
-                    f"<span class='item-sub'>{_esc(p.get('role', ''))}</span></div>"
-                    + "".join(
-                        f"<li>{_esc(strip_citations(ln))}</li>"
-                        for ln in str(p.get("description") or "").splitlines() if ln.strip()
-                    )
-                    + "</div>"
-                )
+            md_blocks.extend(_html_projects(s["projects"]))
         if s.get("education"):
             h2("教育背景")
-            for e in s["education"]:
-                md_blocks.append(
-                    f"<div class='item'><div class='item-head'>"
-                    f"<span class='item-title'>{_esc(e.get('school', ''))}</span>"
-                    f"<span class='item-sub'>{_esc(e.get('degree', ''))} {_esc(e.get('major', ''))}</span>"
-                    f"<span class='item-date'>{_esc(e.get('startDate', ''))} – {_esc(e.get('endDate', ''))}</span></div>"
-                    + (f"<p>{_esc(e['score'])}</p>" if e.get("score") else "")
-                    + "</div>"
-                )
+            md_blocks.extend(_html_education(s["education"]))
         if s.get("skills"):
             h2("技能")
-            md_blocks.append(
-                "<p class='skills'>" + "、".join(_esc(sk.get("name", "")) for sk in s["skills"]) + "</p>"
-            )
+            md_blocks.append(_html_skills(s["skills"]))
         if s.get("awards"):
             h2("荣誉奖项")
-            md_blocks.append(
-                "<ul>" + "".join(
-                    f"<li>{_esc(a.get('title', ''))}" + (f"　{_esc(a['date'])}" if a.get("date") else "") + "</li>"
-                    for a in s["awards"]
-                ) + "</ul>"
-            )
+            md_blocks.append(_html_awards(s["awards"]))
         body = "\n".join(md_blocks)
         contact = " ｜ ".join(x for x in (b.get("email"), b.get("phone")) if x)
         wrapper = COMPACT_TEMPLATE if template == "compact" else HTML_TEMPLATE
@@ -434,7 +695,7 @@ class ResumeService:
         v = self.get_version(version_id)
         s = v["sections"]
         basics = s.get("basics") or {}
-        out: dict = {
+        return {
             "$schema": "https://raw.githubusercontent.com/jsonresume/resume-schema/v1.0.0/schema.json",
             "basics": {
                 "name": basics.get("name", ""),
@@ -443,52 +704,11 @@ class ResumeService:
                 "email": basics.get("email", "") or "",
                 "phone": basics.get("phone", "") or "",
             },
-            "work": [
-                {
-                    "name": w.get("name", ""),
-                    "position": w.get("position", ""),
-                    "startDate": w.get("startDate", "") or "",
-                    "endDate": w.get("endDate", "") or "",
-                    "summary": strip_citations(w.get("summary", "") or ""),
-                    "highlights": [strip_citations(h) for h in (w.get("highlights") or [])],
-                    "_evidence_ids": list(w.get("evidence_ids") or []),
-                }
-                for w in s.get("work") or []
-            ],
-            # 教育：官方键 institution/area/studyType；内部叫 school/major/degree
-            "education": [
-                {
-                    "institution": e.get("school", ""),
-                    "area": e.get("major", "") or "",
-                    "studyType": e.get("degree", "") or "",
-                    "startDate": e.get("startDate", "") or "",
-                    "endDate": e.get("endDate", "") or "",
-                    "score": e.get("score", "") or "",
-                }
-                for e in s.get("education") or []
-            ],
-            "projects": [
-                {
-                    "name": p.get("name", ""),
-                    "role": p.get("role", "") or "",
-                    "url": p.get("url", "") or "",
-                    "description": strip_citations(p.get("description", "") or ""),
-                    "startDate": p.get("startDate", "") or "",
-                    "endDate": p.get("endDate", "") or "",
-                    "_evidence_ids": list(p.get("evidence_ids") or []),
-                }
-                for p in s.get("projects") or []
-            ],
-            "skills": [
-                {"name": k.get("name", ""), "level": str(k.get("level", "")),
-                 "keywords": list(k.get("keywords") or [])}
-                for k in s.get("skills") or []
-            ],
-            "awards": [
-                {"title": a.get("title", ""), "date": a.get("date", "") or "",
-                 "_evidence_ids": list(a.get("evidence_ids") or [])}
-                for a in s.get("awards") or []
-            ],
+            "work": _jr_work(s.get("work") or []),
+            "education": _jr_education(s.get("education") or []),
+            "projects": _jr_projects(s.get("projects") or []),
+            "skills": _jr_skills(s.get("skills") or []),
+            "awards": _jr_awards(s.get("awards") or []),
             "_meta": {
                 "generator": "job-hater",
                 "resume_id": v["resume_id"],
@@ -496,7 +716,6 @@ class ResumeService:
                 "version": v["version"],
             },
         }
-        return out
 
     def import_json_resume(self, profile_id: str, data: dict) -> dict:
         """JSON Resume 标准 → 画像簇（技能/经历/教育/项目）。只取可核实的事实字段；
@@ -511,70 +730,11 @@ class ResumeService:
         if ps.get_profile(profile_id) is None:
             raise ResumeError(f"画像不存在: {profile_id}")
         counts = {"skills": 0, "experiences": 0, "educations": 0, "projects": 0, "headline_filled": 0}
-
-        def _d(v: str | None) -> str | None:
-            s = str(v or "").strip()
-            return s or None
-
-        existing_skills = {s.name for s in ps.list_skills(profile_id)}
-        for sk in data.get("skills") or []:
-            name = _d(sk.get("name"))
-            if not name or name in existing_skills:
-                continue
-            ps.add_skill(
-                profile_id, name=name,
-                aliases=[str(k) for k in (sk.get("keywords") or []) if str(k).strip() and str(k) != name],
-            )
-            existing_skills.add(name)
-            counts["skills"] += 1
-
-        existing_exp = {(e.employer, e.title) for e in ps.list_experiences(profile_id)}
-        for w in data.get("work") or []:
-            employer, title = _d(w.get("name")), _d(w.get("position"))
-            if not employer or not title or (employer, title) in existing_exp:
-                continue
-            ps.add_experience(
-                profile_id, employer=employer, title=title,
-                start_date=_d(w.get("startDate")), end_date=_d(w.get("endDate")),
-                description=_d(w.get("summary")) or None,
-                is_current=str(w.get("endDate") or "").strip() in ("", "至今", "Present", "present"),
-            )
-            existing_exp.add((employer, title))
-            counts["experiences"] += 1
-
-        existing_edu = {e.school for e in ps.list_educations(profile_id)}
-        for e in data.get("education") or []:
-            school = _d(e.get("institution") or e.get("school"))
-            if not school or school in existing_edu:
-                continue
-            ps.add_education(
-                profile_id, school=school,
-                degree=_d(e.get("studyType") or e.get("degree")),
-                major=_d(e.get("area") or e.get("major")),
-                start_date=_d(e.get("startDate")), end_date=_d(e.get("endDate")),
-            )
-            existing_edu.add(school)
-            counts["educations"] += 1
-
-        existing_prj = {p.name for p in ps.list_projects(profile_id)}
-        for p in data.get("projects") or []:
-            name = _d(p.get("name"))
-            if not name or name in existing_prj:
-                continue
-            ps.add_project(
-                profile_id, name=name, role=_d(p.get("role")),
-                url=_d(p.get("url")), description=_d(p.get("description")) or None,
-            )
-            existing_prj.add(name)
-            counts["projects"] += 1
-
-        basics = data.get("basics") or {}
-        profile = ps.get_profile(profile_id)
-        if not profile.headline:
-            label = _d(basics.get("label")) or _d(basics.get("summary"))
-            if label:
-                ps.update_profile_headline(profile_id, label[:120])
-                counts["headline_filled"] = 1
+        _import_skills(ps, profile_id, data.get("skills") or [], counts)
+        _import_experiences(ps, profile_id, data.get("work") or [], counts)
+        _import_educations(ps, profile_id, data.get("education") or [], counts)
+        _import_projects(ps, profile_id, data.get("projects") or [], counts)
+        _fill_headline(ps, profile_id, data.get("basics") or {}, counts)
         return counts
 
     def export_file(self, version_id: str, fmt: str, *, template: str = "classic") -> Path:
@@ -605,48 +765,9 @@ class ResumeService:
             p.write_text(self.render_html(version_id, template=template), encoding="utf-8")
             return p
         if fmt == "pdf":
-            html_path = out_dir / f"{base}.html"
-            html_path.write_text(self.render_html(version_id, template=template), encoding="utf-8")
-            try:
-                from playwright.sync_api import sync_playwright
-            except ImportError as e:
-                raise ResumeError(
-                    "PDF 导出需要 playwright（可选依赖）：pip install jobhater[pdf] 并执行 "
-                    "playwright install chromium。已生成可打印 HTML 作为降级："
-                    f"{html_path}（浏览器打开 → 打印 → 另存为 PDF）"
-                ) from e
-            pdf_path = out_dir / f"{base}.pdf"
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch()
-                page = browser.new_page()
-                page.goto(html_path.as_uri())
-                page.pdf(path=str(pdf_path), format="A4",
-                         margin={"top": "14mm", "bottom": "14mm", "left": "12mm", "right": "12mm"})
-                browser.close()
-            return pdf_path
+            return _export_pdf(self, out_dir, base, version_id, template)
         if fmt == "docx":
-            try:
-                import docx
-            except ImportError as e:
-                raise ResumeError(
-                    "DOCX 导出需要 python-docx（可选依赖）：pip install jobhater[docx]"
-                ) from e
-            p = out_dir / f"{base}.docx"
-            doc = docx.Document()
-            md_lines = self.render_markdown(version_id).splitlines()
-            for line in md_lines:
-                if line.startswith("# "):
-                    doc.add_heading(line[2:], level=0)
-                elif line.startswith("## "):
-                    doc.add_heading(line[3:], level=1)
-                elif line.startswith("### "):
-                    doc.add_heading(line[4:], level=2)
-                elif line.startswith("- "):
-                    doc.add_paragraph(line[2:], style="List Bullet")
-                elif line.strip():
-                    doc.add_paragraph(line)
-            doc.save(str(p))
-            return p
+            return _export_docx(self, out_dir, base, version_id)
         raise ResumeError(f"不支持的导出格式：{fmt}")
 
 
