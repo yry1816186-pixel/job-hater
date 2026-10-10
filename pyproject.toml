@@ -59,6 +59,14 @@ dev = [
     "pytest>=8",
     "httpx>=0.27",
     "ruff>=0.4",
+    # 覆盖率门禁（Phase C quality_contract: 全包行覆盖 ≥ 0.80）
+    "pytest-cov>=7.1",
+    # 圈复杂度门禁引擎（radon 由 xenon 依赖带入；数值阈值门禁见 scripts/check_complexity.py）
+    "xenon>=0.9",
+    # 依赖漏洞审计（Phase C supply chain 门禁）
+    "pip-audit>=2.10",
+    # 依赖锁定（pip-compile 生成 constraints.txt）
+    "pip-tools>=7.5",
 ]
 
 [project.scripts]
@@ -73,7 +81,16 @@ jobhater = ["db/migrations/*.sql", "services/wechat/*.ps1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+# 覆盖率测量默认开启（Phase C quality_contract）；门禁阈值只在 CI/本地全量跑时
+# 经显式 --cov-fail-under=80 生效——子集运行（单文件调试）不会被门禁误伤，
+# 调试时可用 --no-cov 关闭测量。
+addopts = "-q --cov=jobhater --cov-report=term-missing"
+
+[tool.coverage.run]
+source = ["jobhater"]
+
+[tool.coverage.report]
+show_missing = true
 
 [tool.ruff]
 line-length = 100
