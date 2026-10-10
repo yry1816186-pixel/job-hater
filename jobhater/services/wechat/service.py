@@ -34,6 +34,7 @@ from jobhater.services.wechat import parser as wx_parser
 from jobhater.services.wechat import recruit as wx_recruit
 from jobhater.services.wechat.article_fetch import collect_urls, fetch_articles
 from jobhater.services.wechat.decrypt import decrypt_database, verify_key
+from jobhater.services.wechat.detect import WeChatAccount
 from jobhater.services.wechat.detect import detect as detect_env
 from jobhater.services.wechat.keyring_scan import find_key
 from jobhater.services.wechat.ocr import run_ocr
@@ -59,6 +60,47 @@ def hit_id_for(hit: dict) -> str:
 
 
 @contextlib.contextmanager
+def _best_link_index(hits: list[dict]) -> dict[str, int]:
+    """「链接 xxx」投递方式的 URL → 该 URL 下置信度最高 hit 的下标。"""
+    best_by_url: dict[str, int] = {}
+    for i, h in enumerate(hits):
+        am = h.get("apply_method") or ""
+        if am.startswith("链接 "):
+            u = am[3:].strip()
+            if u not in best_by_url or hits[best_by_url[u]].get("confidence", 0) < h.get("confidence", 0):
+                best_by_url[u] = i
+    return best_by_url
+
+
+def _merge_article(hits: list[dict], idx: int | None, url: str, art) -> None:
+    """单篇文章与既有 hit 的融合：更优则回填字段；无对应 hit 则新增一条。"""
+    ah = wx_recruit.analyze((art.title or "") + "\n" + art.text)
+    if not ah or ah.confidence < 0.5:
+        return
+    if idx is None:
+        hits.append({
+            **ah.to_dict(),
+            "talker": "article_fetch",
+            "talker_name": "文章正文（公众号深挖）",
+            "sender_name": "",
+            "create_time": 0,
+            "time_str": "",
+            "source_text": art.text[:4000],
+            "merged": False,
+        })
+        return
+    if not (ah.confidence > hits[idx].get("confidence", 0)
+            or len(art.text) > len(hits[idx].get("source_text", "")) * 1.5):
+        return
+    hits[idx]["source_text"] = art.text[:4000]
+    hits[idx]["confidence"] = ah.confidence
+    for k in ("company", "title", "cities", "salary", "education", "cohort", "kind", "deadline"):
+        v = getattr(ah, k, None)
+        if v and (not hits[idx].get(k) or k in ("cohort", "kind")):
+            hits[idx][k] = v
+    hits[idx]["evidence"] = ah.evidence + ["正文深挖（公众号文章全文）"]
+
+
 def scan_phase(phase: str) -> Iterator[None]:
     """扫描阶段计时（BC-010 wechat_scan_duration_seconds{phase}）。
 
@@ -182,6 +224,47 @@ class WeChatService:
     def _scan_impl(self, min_confidence: float) -> None:
         state = self.state
         # 1) 环境检测
+        account = self._phase_detect(state)
+        if account is None:
+            return
+        want = (
+            [("message", p) for p in account.message_dbs]
+            + [("biz", p) for p in account.biz_dbs]
+            + [("contact", p) for p in account.contact_dbs]
+        )
+        # 2) 密钥提取（全部消息+联系人+公众号库的第一页做锚点：每库密钥独立缓存，多锚提高命中面）
+        key = self._phase_key(state, want)
+        if key is None:
+            return
+        # 3) 解密（消息/联系人；同库共享密钥失败时单独重扫该库）
+        decrypted = self._phase_decrypt(state, account, want, key)
+        if decrypted is None:
+            return
+        contact_dbs = [p for name, p in decrypted.items() if name.startswith("contact")]
+        message_dbs = [p for name, p in decrypted.items() if name.startswith("message")]
+        # 4) 联系人 + 消息
+        state.phase = "parsing"
+        with scan_phase("parsing"):
+            contacts: dict[str, dict] = {}
+            for cdb in contact_dbs:
+                try:
+                    contacts.update(wx_parser.load_contacts(cdb))
+                except Exception:  # noqa: BLE001  # 单个库损坏不阻断整体
+                    continue
+            state.progress_detail = {"contacts": len(contacts)}
+        # 5) 招聘识别（含 burst 合并 + 图片 OCR + 公众号正文深挖两路增强）
+        state.phase = "analyzing"
+        with scan_phase("analyzing"):
+            hits = self._analyze(message_dbs, contacts, account.wxid, min_confidence, state)
+            self._phase_ocr(state, account, hits, min_confidence)
+            self._phase_articles(state, hits)
+            hits.sort(key=lambda h: (-h["confidence"], h.get("create_time") or 0))
+            state.hits = len(hits)
+        # 6) 结果落盘（不含密钥；tmp+rename 原子写，避免轮询读到半文件）
+        self._persist_results(state, account, contacts, hits)
+
+    def _phase_detect(self, state) -> WeChatAccount | None:
+        """阶段 1：环境检测。阻塞项存在时置 failed 并返回 None。"""
         with scan_phase("detecting"):
             env = detect_env()
             if env.blockers:
@@ -189,19 +272,16 @@ class WeChatService:
                 state.error = "；".join(env.blockers)
                 state.finished_at = time.time()
                 self._cleanup_decrypted()  # BC-003: failed 收尾不留历史残留
-                return
+                return None
             account = max(env.accounts, key=lambda a: a.total_db_bytes)
             state.accounts = len(env.accounts)
             state.message = f"账号 {account.wxid}，消息库 {len(account.message_dbs)} 个"
+        return account
 
-        # 2) 密钥提取（全部消息+联系人+公众号库的第一页做锚点：每库密钥独立缓存，多锚提高命中面）
+    def _phase_key(self, state, want) -> bytes | None:
+        """阶段 2：密钥提取。停止/失败时置相应状态并返回 None。"""
         state.phase = "extracting_key"
         with scan_phase("extracting_key"):
-            want = (
-                [("message", p) for p in account.message_dbs]
-                + [("biz", p) for p in account.biz_dbs]
-                + [("contact", p) for p in account.contact_dbs]
-            )
             anchors = []
             for _kind, db in want:
                 try:
@@ -216,7 +296,7 @@ class WeChatService:
             if self._stop_flag.is_set():
                 state.phase = "idle"
                 self._cleanup_decrypted()  # BC-003: 中途停止不留半程明文
-                return
+                return None
             if key is None:
                 state.phase = "failed"
                 state.error = (
@@ -226,9 +306,12 @@ class WeChatService:
                 )
                 state.finished_at = time.time()
                 self._cleanup_decrypted()  # BC-003: failed 收尾不留历史残留
-                return
+                return None
+        return key
 
-        # 3) 解密（消息/联系人；同库共享密钥失败时单独重扫该库）
+    def _phase_decrypt(self, state, account, want, key: bytes) -> dict[str, Path] | None:
+        """阶段 3：逐库解密（同库共享密钥失败时单独重扫该库）。
+        中途停止时置 idle 并返回 None。"""
         state.phase = "decrypting"
         with scan_phase("decrypting"):
             out_root = self.decrypted_dir() / account.key
@@ -239,7 +322,7 @@ class WeChatService:
                 if self._stop_flag.is_set():
                     state.phase = "idle"
                     self._cleanup_decrypted()  # BC-003: 中途停止不留半程明文
-                    return
+                    return None
                 p1 = db.read_bytes()[:4096]
                 k = next((c for c in keys if verify_key(c, p1)), None)
                 if k is None:
@@ -253,89 +336,46 @@ class WeChatService:
                 if r.ok:
                     decrypted[f"{db.parent.name}/{db.name}"] = out
                     state.dbs_decrypted += 1
-            contact_dbs = [p for name, p in decrypted.items() if name.startswith("contact")]
-            message_dbs = [p for name, p in decrypted.items() if name.startswith("message")]
+            return decrypted
 
-        # 4) 联系人 + 消息
-        state.phase = "parsing"
-        with scan_phase("parsing"):
-            contacts: dict[str, dict] = {}
-            for cdb in contact_dbs:
-                try:
-                    contacts.update(wx_parser.load_contacts(cdb))
-                except Exception:  # noqa: BLE001  # 单个库损坏不阻断整体
-                    continue
-            state.progress_detail = {"contacts": len(contacts)}
+    def _phase_ocr(self, state, account, hits: list[dict], min_confidence: float) -> None:
+        """阶段 5.5：图片 OCR 增强通道（Windows cache 明文图：海报/截图里的招聘信息；
+        .dat 专有容器暂无公开解法，此通道覆盖近期看过的图；失败降级不阻断）。"""
+        try:
+            for oh in run_ocr(account.root / "cache"):
+                hit = wx_recruit.analyze(oh.text)
+                if hit and hit.confidence >= min_confidence:
+                    hits.append({
+                        **hit.to_dict(),
+                        "talker": "image_ocr",
+                        "talker_name": "图片识别（海报/截图）",
+                        "sender_name": "",
+                        "create_time": 0,
+                        "time_str": oh.mtime,
+                        "source_text": f"[图片OCR {oh.mtime}] {oh.text}"[:4000],
+                        "merged": False,
+                    })
+        except Exception as e:  # noqa: BLE001  # 增强通道: 任何失败不阻断主结果
+            state.progress_detail = {"ocr_error": str(e)[:200]}
 
-        # 5) 招聘识别（含 burst 合并 + 图片 OCR + 公众号正文深挖两路增强）
-        state.phase = "analyzing"
-        with scan_phase("analyzing"):
-            hits = self._analyze(message_dbs, contacts, account.wxid, min_confidence, state)
+    def _phase_articles(self, state, hits: list[dict]) -> None:
+        """阶段 5.6：公众号文章正文深挖（卡片只带标题摘要，正文里是完整 JD；
+        限速并发抓取，失败/过期链接静默跳过）。"""
+        try:
+            urls = collect_urls(hits)
+            if not urls:
+                return
+            state.progress_detail = {"article_fetch": len(urls)}
+            arts = fetch_articles(urls, progress=lambda p: setattr(state, "progress_detail", {"article_fetching": p}))
+            best_by_url = _best_link_index(hits)
+            for u, art in arts.items():
+                _merge_article(hits, best_by_url.get(u), u, art)
+        except Exception as e:  # noqa: BLE001  # 增强通道: 任何失败不阻断主结果
+            state.progress_detail = {"article_error": str(e)[:200]}
 
-            # 5.5) 图片 OCR 增强通道（Windows cache 明文图：海报/截图里的招聘信息；
-            #      .dat 专有容器暂无公开解法，此通道覆盖近期看过的图；失败降级不阻断）
-            try:
-                for oh in run_ocr(account.root / "cache"):
-                    hit = wx_recruit.analyze(oh.text)
-                    if hit and hit.confidence >= min_confidence:
-                        hits.append({
-                            **hit.to_dict(),
-                            "talker": "image_ocr",
-                            "talker_name": "图片识别（海报/截图）",
-                            "sender_name": "",
-                            "create_time": 0,
-                            "time_str": oh.mtime,
-                            "source_text": f"[图片OCR {oh.mtime}] {oh.text}"[:4000],
-                            "merged": False,
-                        })
-            except Exception as e:  # noqa: BLE001  # 增强通道: 任何失败不阻断主结果
-                state.progress_detail = {"ocr_error": str(e)[:200]}
-
-            # 5.6) 公众号文章正文深挖（卡片只带标题摘要，正文里是完整 JD；
-            #      限速并发抓取，失败/过期链接静默跳过）
-            try:
-                urls = collect_urls(hits)
-                if urls:
-                    state.progress_detail = {"article_fetch": len(urls)}
-                    arts = fetch_articles(urls, progress=lambda p: setattr(state, "progress_detail", {"article_fetching": p}))
-                    best_by_url: dict[str, int] = {}
-                    for i, h in enumerate(hits):
-                        am = h.get("apply_method") or ""
-                        if am.startswith("链接 "):
-                            u = am[3:].strip()
-                            if u not in best_by_url or hits[best_by_url[u]].get("confidence", 0) < h.get("confidence", 0):
-                                best_by_url[u] = i
-                    for u, art in arts.items():
-                        ah = wx_recruit.analyze((art.title or "") + "\n" + art.text)
-                        if not ah or ah.confidence < 0.5:
-                            continue
-                        idx = best_by_url.get(u)
-                        if idx is not None and (ah.confidence > hits[idx].get("confidence", 0) or len(art.text) > len(hits[idx].get("source_text", "")) * 1.5):
-                            hits[idx]["source_text"] = art.text[:4000]
-                            hits[idx]["confidence"] = ah.confidence
-                            for k in ("company", "title", "cities", "salary", "education", "cohort", "kind", "deadline"):
-                                v = getattr(ah, k, None)
-                                if v and (not hits[idx].get(k) or k in ("cohort", "kind")):
-                                    hits[idx][k] = v
-                            hits[idx]["evidence"] = ah.evidence + ["正文深挖（公众号文章全文）"]
-                        elif idx is None:
-                            hits.append({
-                                **ah.to_dict(),
-                                "talker": "article_fetch",
-                                "talker_name": "文章正文（公众号深挖）",
-                                "sender_name": "",
-                                "create_time": 0,
-                                "time_str": "",
-                                "source_text": art.text[:4000],
-                                "merged": False,
-                            })
-            except Exception as e:  # noqa: BLE001  # 增强通道: 任何失败不阻断主结果
-                state.progress_detail = {"article_error": str(e)[:200]}
-            hits.sort(key=lambda h: (-h["confidence"], h.get("create_time") or 0))
-            state.hits = len(hits)
-
-        # 6) 结果落盘（不含密钥；tmp+rename 原子写，避免轮询读到半文件）
-        #    每条 hit 标注内容寻址 hit_id（BC-006）——导入选择键随结果固化
+    def _persist_results(self, state, account, contacts: dict, hits: list[dict]) -> None:
+        """阶段 6：结果落盘（不含密钥；tmp+rename 原子写，避免轮询读到半文件）。
+        每条 hit 标注内容寻址 hit_id（BC-006）——导入选择键随结果固化。"""
         for h in hits:
             h.setdefault("hit_id", hit_id_for(h))
         result = {
