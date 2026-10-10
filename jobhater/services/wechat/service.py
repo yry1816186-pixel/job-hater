@@ -59,7 +59,22 @@ def hit_id_for(hit: dict) -> str:
     return hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
 
 
-@contextlib.contextmanager
+def _want_dbs(account: WeChatAccount) -> list[tuple[str, Path]]:
+    """待解密库清单（消息+公众号+联系人），附类别标签。"""
+    return (
+        [("message", p) for p in account.message_dbs]
+        + [("biz", p) for p in account.biz_dbs]
+        + [("contact", p) for p in account.contact_dbs]
+    )
+
+
+def _partition_decrypted(decrypted: dict[str, Path]) -> tuple[list[Path], list[Path]]:
+    """解密产物按类别分区：。"""
+    contact_dbs = [p for name, p in decrypted.items() if name.startswith("contact")]
+    message_dbs = [p for name, p in decrypted.items() if name.startswith("message")]
+    return contact_dbs, message_dbs
+
+
 def _best_link_index(hits: list[dict]) -> dict[str, int]:
     """「链接 xxx」投递方式的 URL → 该 URL 下置信度最高 hit 的下标。"""
     best_by_url: dict[str, int] = {}
@@ -101,6 +116,7 @@ def _merge_article(hits: list[dict], idx: int | None, url: str, art) -> None:
     hits[idx]["evidence"] = ah.evidence + ["正文深挖（公众号文章全文）"]
 
 
+@contextlib.contextmanager
 def scan_phase(phase: str) -> Iterator[None]:
     """扫描阶段计时（BC-010 wechat_scan_duration_seconds{phase}）。
 
@@ -227,11 +243,7 @@ class WeChatService:
         account = self._phase_detect(state)
         if account is None:
             return
-        want = (
-            [("message", p) for p in account.message_dbs]
-            + [("biz", p) for p in account.biz_dbs]
-            + [("contact", p) for p in account.contact_dbs]
-        )
+        want = _want_dbs(account)
         # 2) 密钥提取（全部消息+联系人+公众号库的第一页做锚点：每库密钥独立缓存，多锚提高命中面）
         key = self._phase_key(state, want)
         if key is None:
@@ -240,9 +252,16 @@ class WeChatService:
         decrypted = self._phase_decrypt(state, account, want, key)
         if decrypted is None:
             return
-        contact_dbs = [p for name, p in decrypted.items() if name.startswith("contact")]
-        message_dbs = [p for name, p in decrypted.items() if name.startswith("message")]
+        contact_dbs, message_dbs = _partition_decrypted(decrypted)
         # 4) 联系人 + 消息
+        contacts = self._phase_contacts(state, contact_dbs)
+        # 5) 招聘识别（含 burst 合并 + 图片 OCR + 公众号正文深挖两路增强）
+        hits = self._phase_analyze(state, account, message_dbs, contacts, min_confidence)
+        # 6) 结果落盘（不含密钥；tmp+rename 原子写，避免轮询读到半文件）
+        self._persist_results(state, account, contacts, hits)
+
+    def _phase_contacts(self, state, contact_dbs) -> dict[str, dict]:
+        """阶段 4：加载联系人（单个库损坏不阻断整体）。"""
         state.phase = "parsing"
         with scan_phase("parsing"):
             contacts: dict[str, dict] = {}
@@ -252,7 +271,10 @@ class WeChatService:
                 except Exception:  # noqa: BLE001  # 单个库损坏不阻断整体
                     continue
             state.progress_detail = {"contacts": len(contacts)}
-        # 5) 招聘识别（含 burst 合并 + 图片 OCR + 公众号正文深挖两路增强）
+        return contacts
+
+    def _phase_analyze(self, state, account, message_dbs, contacts, min_confidence) -> list[dict]:
+        """阶段 5：招聘识别（burst 合并 + 图片 OCR + 公众号正文深挖两路增强）。"""
         state.phase = "analyzing"
         with scan_phase("analyzing"):
             hits = self._analyze(message_dbs, contacts, account.wxid, min_confidence, state)
@@ -260,8 +282,7 @@ class WeChatService:
             self._phase_articles(state, hits)
             hits.sort(key=lambda h: (-h["confidence"], h.get("create_time") or 0))
             state.hits = len(hits)
-        # 6) 结果落盘（不含密钥；tmp+rename 原子写，避免轮询读到半文件）
-        self._persist_results(state, account, contacts, hits)
+        return hits
 
     def _phase_detect(self, state) -> WeChatAccount | None:
         """阶段 1：环境检测。阻塞项存在时置 failed 并返回 None。"""
