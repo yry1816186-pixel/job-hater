@@ -63,6 +63,72 @@ def _today() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+def _pick(raw: dict, *keys: str) -> str:
+    """按序取第一个非空键值并 strip（与手写 or 链语义一致：None/空串跳过）。"""
+    for k in keys:
+        if raw.get(k):
+            return str(raw.get(k)).strip()
+    return ""
+
+
+def _pick_raw(raw: dict, *keys: str) -> str:
+    """同 _pick 但不 strip——选中值保持原样（供后续自有清洗的字段，如 description）。"""
+    for k in keys:
+        if raw.get(k):
+            return str(raw.get(k))
+    return ""
+
+
+def _pick_opt(raw: dict, *keys: str) -> str | None:
+    v = _pick(raw, *keys)
+    return v or None
+
+
+def _cohort(raw: dict) -> int:
+    """届别（如 2027）：无对应列的原样事实字段，非数字容错返回 0。"""
+    try:
+        return int(raw.get("graduation_year") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _parse_experience(raw: dict, desc: str, extras: dict) -> tuple[float | None, str | None]:
+    """经验年限：显式字段优先，缺失时扫描述并在 extras 记推断依据。"""
+    exp_text = _pick(raw, "experience_required", "experience")
+    exp_years = tp.parse_experience_years(exp_text or None)
+    if exp_years is None and desc:
+        exp_years = tp.parse_experience_years(desc)
+        if exp_years is not None:
+            extras["inferences"].append(
+                {"field": "experience_required_min", "value": exp_years,
+                 "source": "description_scan"}
+            )
+    return exp_years, exp_text or None
+
+
+def _bump_outcome(stats: IngestStats, outcome: str) -> None:
+    """单条去向描述 → IngestStats 计数（前缀约定的四类去向）。"""
+    if outcome.startswith("入库"):
+        stats.added += 1
+    elif "补全" in outcome:
+        stats.enriched += 1
+    elif outcome.startswith("近似去重"):
+        stats.deduped_near += 1
+    elif outcome.startswith("去重"):
+        stats.deduped_exact += 1
+
+
+def _insert_outcome(job: JobPosting) -> str:
+    """新入库行的去向描述（近似去重/同文异题/过期/普通）。"""
+    if job.extras.get("near_dup_of"):
+        return f"近似去重标记入库（near_dup_of={job.extras['near_dup_of']}）"
+    if job.extras.get("canonical_of"):
+        return f"同文异题标记入库（canonical_of={job.extras['canonical_of']}）"
+    if job.status == JobStatus.EXPIRED:
+        return "入库（标记为已过期）"
+    return "入库"
+
+
 class JobService:
     def __init__(self, con: sqlite3.Connection) -> None:
         self.con = con
@@ -210,14 +276,7 @@ class JobService:
                 stats.details.append(
                     {"id": job.id, "title": job.title, "company": job.employer_name, "result": outcome}
                 )
-                if outcome.startswith("入库"):
-                    stats.added += 1
-                elif "补全" in outcome:
-                    stats.enriched += 1
-                elif outcome.startswith("近似去重"):
-                    stats.deduped_near += 1
-                elif outcome.startswith("去重"):
-                    stats.deduped_exact += 1
+                _bump_outcome(stats, outcome)
         # BC-010：入库计数（事务提交后落账）——只计真实新增（added），
         # 去重/拒绝的岗位没有进入库存，不重复计账。
         if stats.added:
@@ -230,15 +289,10 @@ class JobService:
         """原始条目 → 统一岗位契约。缺字段如实留空（None），绝不臆造；
         推断类字段（批次类型/办公模式）把依据写进 extras，可审计。"""
         title = " ".join(str(raw.get("title", "")).split())
-        company = str(
-            raw.get("company") or raw.get("employer") or raw.get("employer_name")
-            or raw.get("company_name") or ""
-        ).strip()
+        company = _pick(raw, "company", "employer", "employer_name", "company_name")
         if not title or not company:
             return None
-        desc = tp.clean_whitespace(
-            str(raw.get("description") or raw.get("jd_text") or raw.get("content") or "")
-        )
+        desc = tp.clean_whitespace(_pick_raw(raw, "description", "jd_text", "content"))
         text = f"{title} {company} {desc}".lower()
         extras: dict = {"inferences": []}
 
@@ -248,56 +302,38 @@ class JobService:
                 {"field": "recruitment_type", "value": recruitment.value, "confidence": rec_conf}
             )
         work_mode = _infer_work_mode(text)
-        exp_text = str(
-            raw.get("experience_required") or raw.get("experience") or ""
-        ).strip()
-        exp_years = tp.parse_experience_years(exp_text or None)
-        if exp_years is None and desc:
-            exp_years = tp.parse_experience_years(desc)
-            if exp_years is not None:
-                extras["inferences"].append(
-                    {"field": "experience_required_min", "value": exp_years,
-                     "source": "description_scan"}
-                )
-        sal_text = str(
-            raw.get("salary") or raw.get("salary_text") or ""
-        ).strip()
+        exp_years, exp_text = _parse_experience(raw, desc, extras)
+        sal_text = _pick(raw, "salary", "salary_text")
         sal_min, sal_max, sal_months = tp.parse_salary(sal_text)
-        city = str(raw.get("city") or raw.get("location") or "").strip() or None
+        city = _pick_opt(raw, "city", "location")
         flags = _factual_flags(text)
         if flags:
             extras["flags"] = flags
         # 届别（如 2027）是原样事实字段：无对应列，透传进 extras 供筛选/展示
-        try:
-            cohort = int(raw.get("graduation_year") or 0)
-        except (TypeError, ValueError):
-            cohort = 0
+        cohort = _cohort(raw)
         if cohort:
             extras["graduation_year"] = cohort
 
-        employer_name = company
         content_basis = tp.norm_key(company) + "|" + tp.norm_key(title) + "|" + tp.norm_key(
             (desc or "")[:200]
         )
-        job = JobPosting(
+        return JobPosting(
             id=new_id("job"),
-            employer_name=employer_name,
+            employer_name=company,
             source_id=source_id,
-            source_job_id=str(raw.get("source_job_id") or raw.get("id") or "").strip() or None,
-            canonical_url=str(raw.get("url") or raw.get("canonical_url") or "").strip() or None,
+            source_job_id=_pick_opt(raw, "source_job_id", "id"),
+            canonical_url=_pick_opt(raw, "url", "canonical_url"),
             title=title,
-            department=str(raw.get("department") or "").strip() or None,
-            recruiter_name=str(raw.get("recruiter_name") or raw.get("hr_name") or "").strip() or None,
+            department=_pick_opt(raw, "department"),
+            recruiter_name=_pick_opt(raw, "recruiter_name", "hr_name"),
             city=city,
-            district=str(raw.get("district") or "").strip() or None,
+            district=_pick_opt(raw, "district"),
             work_mode=work_mode,
-            employment_type=str(raw.get("employment_type") or "").strip() or None,
+            employment_type=_pick_opt(raw, "employment_type"),
             recruitment_type=recruitment,
             experience_required_min=exp_years,
-            experience_required_text=exp_text or None,
-            education_required=str(
-                raw.get("education_required") or raw.get("education") or ""
-            ).strip() or None,
+            experience_required_text=exp_text,
+            education_required=_pick_opt(raw, "education_required", "education"),
             salary_min_k=sal_min,
             salary_max_k=sal_max,
             salary_months=sal_months,
@@ -314,7 +350,6 @@ class JobService:
             dedupe_key=tp.norm_key(company) + "|" + tp.norm_key(title),
             extras=extras,
         )
-        return job
 
     # ---------- 存储与去重 ----------
 
@@ -330,28 +365,9 @@ class JobService:
     ) -> str:
         """返回去向描述。在 ingest 的批量事务内执行——所有写操作不再各自开事务。
         去重索引（调用方预装载）随写入原地更新，保证批内后续行可见。"""
-        # L1: 同源同 ID
-        if job.source_job_id and (job.source_id, job.source_job_id) in src_pairs:
-            row = self.con.execute(
-                "SELECT id, description FROM job_postings WHERE source_id=? AND source_job_id=?",
-                (job.source_id, job.source_job_id),
-            ).fetchone()
-            if row:
-                self._snapshot(row["id"], job, raw, now)
-                if not (row["description"] or "").strip() and job.description:
-                    self._enrich(row["id"], job, now)
-                    return "去重并补全JD（同源同ID）"
-                return "去重跳过（同源同ID）"
-        # L2: 跨源 dedupe_key
-        hit = existing_by_key.get(job.dedupe_key)
-        if hit:
-            job_id, has_desc = hit
-            self._snapshot(job_id, job, raw, now)
-            if not has_desc and job.description:
-                self._enrich(job_id, job, now)
-                existing_by_key[job.dedupe_key] = (job_id, True)
-                return "去重并补全JD（跨源同岗）"
-            return "去重跳过（跨源同岗）"
+        deduped = self._dedupe_outcome(job, raw, now, existing_by_key, src_pairs)
+        if deduped is not None:
+            return deduped
         # L3: 近似去重（同雇主 + 标题相似，内存索引）
         emp_norm = tp.norm_key(job.employer_name)
         near = None
@@ -368,6 +384,20 @@ class JobService:
         # 过期事实检测（数据事实，非用户偏好）
         if _is_expired(job):
             job.status = JobStatus.EXPIRED
+        self._insert_new_job(job, existing_by_key, src_pairs, content_first, near_titles, emp_norm)
+        self._snapshot(job.id, job, raw, now)
+        return _insert_outcome(job)
+
+    def _insert_new_job(
+        self,
+        job: JobPosting,
+        existing_by_key: dict[str, tuple[str, bool]],
+        src_pairs: set[tuple[str, str]],
+        content_first: dict[str, str],
+        near_titles: dict[str, list[tuple[str, str]]],
+        emp_norm: str,
+    ) -> None:
+        """写入新岗位行并原地更新去重索引（批内后续行可见）。"""
         employer_id = self._resolve_employer(job.employer_name)
         search_text = tp.tokenize_for_fts(
             f"{job.title} {job.employer_name} {job.description or ''} "
@@ -406,14 +436,39 @@ class JobService:
             src_pairs.add((job.source_id, job.source_job_id))
         content_first.setdefault(job.content_hash, job.id)
         near_titles.setdefault(emp_norm, []).append((job.id, job.title))
-        self._snapshot(job.id, job, raw, now)
-        if job.extras.get("near_dup_of"):
-            return f"近似去重标记入库（near_dup_of={job.extras['near_dup_of']}）"
-        if job.extras.get("canonical_of"):
-            return f"同文异题标记入库（canonical_of={job.extras['canonical_of']}）"
-        if job.status == JobStatus.EXPIRED:
-            return "入库（标记为已过期）"
-        return "入库"
+
+    def _dedupe_outcome(
+        self,
+        job: JobPosting,
+        raw: dict,
+        now: str,
+        existing_by_key: dict[str, tuple[str, bool]],
+        src_pairs: set[tuple[str, str]],
+    ) -> str | None:
+        """L1/L2 精确去重：命中返回去向描述（含快照与按需补全），未命中返回 None。"""
+        # L1: 同源同 ID
+        if job.source_job_id and (job.source_id, job.source_job_id) in src_pairs:
+            row = self.con.execute(
+                "SELECT id, description FROM job_postings WHERE source_id=? AND source_job_id=?",
+                (job.source_id, job.source_job_id),
+            ).fetchone()
+            if row:
+                self._snapshot(row["id"], job, raw, now)
+                if not (row["description"] or "").strip() and job.description:
+                    self._enrich(row["id"], job, now)
+                    return "去重并补全JD（同源同ID）"
+                return "去重跳过（同源同ID）"
+        # L2: 跨源 dedupe_key
+        hit = existing_by_key.get(job.dedupe_key)
+        if hit:
+            job_id, has_desc = hit
+            self._snapshot(job_id, job, raw, now)
+            if not has_desc and job.description:
+                self._enrich(job_id, job, now)
+                existing_by_key[job.dedupe_key] = (job_id, True)
+                return "去重并补全JD（跨源同岗）"
+            return "去重跳过（跨源同岗）"
+        return None
 
     def _snapshot(self, job_id: str, job: JobPosting, raw: dict, now: str) -> None:
         """在调用方事务内写入原始快照（不在本方法内开事务）。"""
