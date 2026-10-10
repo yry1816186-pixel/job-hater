@@ -72,6 +72,198 @@ class KeywordTerm:
 
 
 class ATSScanError(ValueError):
+    pass
+
+
+def _synonym_group_index() -> dict[str, str]:
+    """同义词组 → 归一化词条索引（组内任一写法出现都算该技能）。"""
+    group_of: dict[str, str] = {}
+    for canon, variants in SKILL_SYNONYM_GROUPS.items():
+        for v in [canon, *variants]:
+            group_of[v.lower()] = canon
+    return group_of
+
+
+def _register_term(display: str, category_hint: str | None, counts: dict,
+                   group_of: dict[str, str], title_l: str, req_l: str, body_l: str) -> None:
+    """登记/累加一个词条：同义词组归一、软硬技能分类、标题/要求/正文三路计数。"""
+    low = display.lower()
+    canon = group_of.get(low)
+    key = canon if canon else low
+    if canon:
+        variants = [canon.lower(), *[v.lower() for v in SKILL_SYNONYM_GROUPS[canon]]]
+    else:
+        variants = [low]
+    if key in counts:
+        t = counts[key]
+    else:
+        t = counts[key] = KeywordTerm(
+            term=key, display=display,
+            category=_term_category(variants, canon, category_hint),
+            variants=list(variants),
+        )
+    t.jd_count += sum(
+        len(re.findall(re.escape(v), body_l))
+        + len(re.findall(re.escape(v), req_l))
+        for v in variants
+    )
+    t.in_title = t.in_title or any(v in title_l for v in variants)
+    t.in_requirements = t.in_requirements or any(v in req_l for v in variants)
+
+
+def _term_category(variants: list[str], canon: str | None,
+                   category_hint: str | None) -> str:
+    """词条分类：软技能词表命中 → soft；同义词组成员 → hard；其余用信源提示。"""
+    soft_words = [w.lower() for w in SOFT_SKILL_WORDS]
+    if any(v in soft_words for v in variants):
+        return "soft"
+    if canon:
+        return "hard"
+    return category_hint or "other"
+
+
+def _collect_structured_keywords(job: dict, counts: dict, group_of: dict) -> None:
+    """1) 结构化 keywords 字段（信源机器可读，权重最高）→ 默认 hard。"""
+    for k in job["keywords"]:
+        k = k.strip()
+        if k and k.lower() not in _STOPWORDS and len(k) >= 2:
+            _register_term(k, "hard", counts, group_of,
+                           job["title"].lower(), job["requirements"].lower(),
+                           job["body"].lower())
+
+
+def _collect_title_terms(job: dict, counts: dict, group_of: dict) -> None:
+    """2) 标题分词（职位名即最强的岗位定义信号）。"""
+    title_l = job["title"].lower()
+    for w, _flag in pseg.cut(job["title"]):
+        w = w.strip()
+        if len(w) >= 2 and w.lower() not in _STOPWORDS:
+            _register_term(w, None, counts, group_of, title_l,
+                           job["requirements"].lower(), job["body"].lower())
+    for tok in _LATIN_RE.findall(job["title"]):
+        if tok.lower() not in _STOPWORDS:
+            _register_term(tok, "hard", counts, group_of, title_l,
+                           job["requirements"].lower(), job["body"].lower())
+
+
+def _collect_body_terms(job: dict, counts: dict, group_of: dict) -> None:
+    """3) 正文 + 任职要求：名词性中文词 + 英文技术词。"""
+    text = job["body"] + "\n" + job["requirements"]
+    for w, flag in pseg.cut(text):
+        w = w.strip()
+        if len(w) < 2 or w.lower() in _STOPWORDS:
+            continue
+        if flag.startswith("n") or flag in ("vn", "eng"):
+            _register_term(w, None, counts, group_of, job["title"].lower(),
+                           job["requirements"].lower(), job["body"].lower())
+    for tok in _LATIN_RE.findall(text):
+        if tok.lower() not in _STOPWORDS and len(tok) >= 2:
+            _register_term(tok, "hard", counts, group_of, job["title"].lower(),
+                           job["requirements"].lower(), job["body"].lower())
+
+
+def _finalize_terms(counts: dict) -> list[KeywordTerm]:
+    """权重计算 + 信号量过滤 + 排序截断（上限防长尾淹没重点）。"""
+    out = [t for t in counts.values() if t.jd_count > 0 or t.in_title]
+    for t in out:
+        t.weight = (
+            (3 if t.in_title else 1)
+            * (2 if t.in_requirements else 1)
+            * min(t.jd_count, 3)
+            * {"hard": 1.0, "soft": 0.8, "other": 0.6}[t.category]
+        )
+    # 只保留有信号量的词：标题命中、要求命中或出现≥2 次（单次正文提及噪声大）
+    out = [t for t in out if t.in_title or t.in_requirements or t.jd_count >= 2]
+    out.sort(key=lambda t: -t.weight)
+    return out[:60]
+
+
+def _contact_check(sections: dict) -> dict:
+    b = sections.get("basics") or {}
+    contact_ok = bool((b.get("email") or "").strip() and (b.get("phone") or "").strip())
+    return {
+        "item": "联系方式完整（邮箱+电话）", "ok": contact_ok, "score": 10,
+        "fix": "在「我的画像」补全手机/邮箱——缺失直接导致 HR 联系不到你",
+    }
+
+
+def _sections_check(sections: dict) -> dict:
+    nonempty = [n for n in ("work", "projects", "education", "skills") if sections.get(n)]
+    sections_ok = len(nonempty) >= 3
+    return {
+        "item": f"标准分节（现有 {len(nonempty)}/4：{'、'.join(nonempty) or '无'}）",
+        "ok": sections_ok, "score": 10,
+        "fix": "ATS 解析依赖标准分节标题；至少保留 经历/项目/教育/技能 中的 3 节",
+    }
+
+
+def _dates_check(sections: dict) -> dict:
+    dates: list[str] = []
+    for coll in ("work", "projects", "education"):
+        for item in sections.get(coll) or []:
+            dates += [str(item.get(k) or "") for k in ("startDate", "endDate")]
+    bad = [d for d in dates if d and not _DATE_OK_RE.match(d)]
+    return {
+        "item": f"日期格式一致（YYYY-MM；{'异常: ' + bad[0] if bad else '全部合规'}）",
+        "ok": not bad, "score": 10,
+        "fix": "机器解析对 '2024.03'/'2024年3月' 等写法易错位；统一用 2024-03",
+    }
+
+
+def _quantification_advisory(sections: dict) -> dict | None:
+    """量化成果占比建议（有 bullet 才出）。"""
+    bullets: list[str] = []
+    for coll in ("work", "projects"):
+        for item in sections.get(coll) or []:
+            bullets += [str(h) for h in (item.get("highlights") or [])]
+            for ln in str(item.get("summary") or "").splitlines():
+                bullets.append(ln)
+    if not bullets:
+        return None
+    quantified = sum(1 for b in bullets if re.search(r"\d", b))
+    ratio = round(quantified / len(bullets), 2)
+    return {
+        "kind": "quantification",
+        "title": f"量化成果：{quantified}/{len(bullets)} 条 bullet 含数字（{int(ratio*100)}%）",
+        "detail": "带数字的成果比形容词更有说服力；只补真实数字，不要编。",
+    }
+
+
+def _title_alignment_advisory(sections: dict, job: dict) -> list[dict]:
+    """职位名对齐建议（label 与 JD 都非空才出）。"""
+    label = ((sections.get("basics") or {}).get("label") or "").lower()
+    title_l = job["title"].lower()
+    if not (label and title_l):
+        return []
+    overlap = ATSScanService._title_overlap(label, title_l)
+    return [{
+        "kind": "title_alignment",
+        "title": f"职位名对齐：简历 label「{label}」 vs JD「{title_l}」词面重合 {overlap} 词",
+        "detail": "label 与目标职位一致可提高 HR 关键词检索命中率（如实改写，不撒谎）。",
+    }]
+
+
+def _stuffing_warning(sec_texts: dict[str, str], matched: list[dict]) -> list[dict]:
+    """关键词堆砌黄牌：技能词只出现在 skills 分节、无经历佐证。"""
+    skills_text = (sec_texts.get("skills") or "").lower()
+    evidence_text = " ".join(
+        sec_texts.get(k, "") for k in ("work", "projects")
+    ).lower()
+    stuffed = [
+        e["term"] for e in matched
+        if e["category"] == "hard"
+        and e["term"].lower() in skills_text
+        and e["term"].lower() not in evidence_text
+    ]
+    if not stuffed:
+        return []
+    return [{
+        "kind": "stuffing_warning",
+        "title": f"疑似堆砌（不计分，仅提醒）：{len(stuffed)} 个技能词只出现在技能栏"
+                 f"（{ '、'.join(stuffed[:5]) }{'…' if len(stuffed) > 5 else ''}）",
+        "detail": "经历/项目中没有任何这些技能的支撑痕迹。HR 与背调最反感无上下文的"
+                  "技能罗列——用真实经历佐证，或从简历移除。",
+    }]
     """非法扫描请求（岗位/简历版本不存在、简历无内容等）。"""
 
 
@@ -153,80 +345,12 @@ class ATSScanService:
         }
 
     def _extract_jd_keywords(self, job: dict) -> list[KeywordTerm]:
-        title_l = job["title"].lower()
-        req_l = job["requirements"].lower()
-        body_l = job["body"].lower()
-        # 同义词组 → 归一化词条（组内任一写法出现都算该技能）
-        group_of: dict[str, str] = {}
-        for canon, variants in SKILL_SYNONYM_GROUPS.items():
-            for v in [canon, *variants]:
-                group_of[v.lower()] = canon
-
         counts: dict[str, KeywordTerm] = {}
-
-        def _register(display: str, category_hint: str | None, where: str) -> None:
-            low = display.lower()
-            canon = group_of.get(low)
-            key = canon if canon else low
-            if canon:
-                variants = [canon.lower(), *[v.lower() for v in SKILL_SYNONYM_GROUPS[canon]]]
-            else:
-                variants = [low]
-            if key in counts:
-                t = counts[key]
-            else:
-                category = (
-                    "soft" if any(v in [w.lower() for w in SOFT_SKILL_WORDS] for v in variants)
-                    else "hard" if canon else (category_hint or "other")
-                )
-                t = counts[key] = KeywordTerm(
-                    term=key, display=display, category=category, variants=list(variants),
-                )
-            t.jd_count += sum(
-                len(re.findall(re.escape(v), body_l))
-                + len(re.findall(re.escape(v), req_l))
-                for v in variants
-            )
-            t.in_title = t.in_title or any(v in title_l for v in variants)
-            t.in_requirements = t.in_requirements or any(v in req_l for v in variants)
-
-        # 1) 结构化 keywords 字段（信源机器可读，权重最高）→ 默认 hard
-        for k in job["keywords"]:
-            k = k.strip()
-            if k and k.lower() not in _STOPWORDS and len(k) >= 2:
-                _register(k, "hard", "keywords")
-        # 2) 标题分词（职位名即最强的岗位定义信号）
-        for w, _flag in pseg.cut(job["title"]):
-            w = w.strip()
-            if len(w) >= 2 and w.lower() not in _STOPWORDS:
-                _register(w, None, "title")
-        for tok in _LATIN_RE.findall(job["title"]):
-            if tok.lower() not in _STOPWORDS:
-                _register(tok, "hard", "title")
-        # 3) 正文 + 任职要求：名词性中文词 + 英文技术词
-        text = job["body"] + "\n" + job["requirements"]
-        for w, flag in pseg.cut(text):
-            w = w.strip()
-            if len(w) < 2 or w.lower() in _STOPWORDS:
-                continue
-            if flag.startswith("n") or flag in ("vn", "eng"):
-                _register(w, None, "body")
-        for tok in _LATIN_RE.findall(text):
-            if tok.lower() not in _STOPWORDS and len(tok) >= 2:
-                _register(tok, "hard", "body")
-
-        out = [t for t in counts.values() if t.jd_count > 0 or t.in_title]
-        for t in out:
-            t.weight = (
-                (3 if t.in_title else 1)
-                * (2 if t.in_requirements else 1)
-                * min(t.jd_count, 3)
-                * {"hard": 1.0, "soft": 0.8, "other": 0.6}[t.category]
-            )
-        # 只保留有信号量的词：标题命中、要求命中或出现≥2 次（单次正文提及噪声大）
-        out = [t for t in out if t.in_title or t.in_requirements or t.jd_count >= 2]
-        out.sort(key=lambda t: -t.weight)
-        return out[:60]  # 上限防长尾淹没重点
+        group_of = _synonym_group_index()
+        _collect_structured_keywords(job, counts, group_of)
+        _collect_title_terms(job, counts, group_of)
+        _collect_body_terms(job, counts, group_of)
+        return _finalize_terms(counts)
 
     # ---------- 简历侧 ----------
 
@@ -311,35 +435,9 @@ class ATSScanService:
     def _format_checks(sections: dict) -> tuple[list[dict], float]:
         checks: list[dict] = []
         score = 0.0
-        b = sections.get("basics") or {}
-        contact_ok = bool((b.get("email") or "").strip() and (b.get("phone") or "").strip())
-        checks.append({
-            "item": "联系方式完整（邮箱+电话）", "ok": contact_ok, "score": 10,
-            "fix": "在「我的画像」补全手机/邮箱——缺失直接导致 HR 联系不到你",
-        })
-        score += 10 if contact_ok else 0
-
-        nonempty = [n for n in ("work", "projects", "education", "skills") if sections.get(n)]
-        sections_ok = len(nonempty) >= 3
-        checks.append({
-            "item": f"标准分节（现有 {len(nonempty)}/4：{'、'.join(nonempty) or '无'}）",
-            "ok": sections_ok, "score": 10,
-            "fix": "ATS 解析依赖标准分节标题；至少保留 经历/项目/教育/技能 中的 3 节",
-        })
-        score += 10 if sections_ok else 0
-
-        dates: list[str] = []
-        for coll in ("work", "projects", "education"):
-            for item in sections.get(coll) or []:
-                dates += [str(item.get(k) or "") for k in ("startDate", "endDate")]
-        bad = [d for d in dates if d and not _DATE_OK_RE.match(d)]
-        dates_ok = not bad
-        checks.append({
-            "item": f"日期格式一致（YYYY-MM；{'异常: ' + bad[0] if bad else '全部合规'}）",
-            "ok": dates_ok, "score": 10,
-            "fix": "机器解析对 '2024.03'/'2024年3月' 等写法易错位；统一用 2024-03",
-        })
-        score += 10 if dates_ok else 0
+        for check in (_contact_check(sections), _sections_check(sections), _dates_check(sections)):
+            checks.append(check)
+            score += check["score"] if check["ok"] else 0
         return checks, score
 
     # ---------- 仅建议项（不计分） ----------
@@ -348,50 +446,11 @@ class ATSScanService:
         self, sections: dict, sec_texts: dict[str, str], job: dict, matched: list[dict],
     ) -> list[dict]:
         out: list[dict] = []
-        # 量化成果占比
-        bullets: list[str] = []
-        for coll in ("work", "projects"):
-            for item in sections.get(coll) or []:
-                bullets += [str(h) for h in (item.get("highlights") or [])]
-                for ln in str(item.get("summary") or "").splitlines():
-                    bullets.append(ln)
-        if bullets:
-            quantified = sum(1 for b in bullets if re.search(r"\d", b))
-            ratio = round(quantified / len(bullets), 2)
-            out.append({
-                "kind": "quantification",
-                "title": f"量化成果：{quantified}/{len(bullets)} 条 bullet 含数字（{int(ratio*100)}%）",
-                "detail": "带数字的成果比形容词更有说服力；只补真实数字，不要编。",
-            })
-        # 职位名对齐
-        label = ((sections.get("basics") or {}).get("label") or "").lower()
-        title_l = job["title"].lower()
-        if label and title_l:
-            overlap = self._title_overlap(label, title_l)
-            out.append({
-                "kind": "title_alignment",
-                "title": f"职位名对齐：简历 label「{label}」 vs JD「{title_l}」词面重合 {overlap} 词",
-                "detail": "label 与目标职位一致可提高 HR 关键词检索命中率（如实改写，不撒谎）。",
-            })
-        # 关键词堆砌黄牌：技能词只出现在 skills 分节
-        skills_text = (sec_texts.get("skills") or "").lower()
-        evidence_text = " ".join(
-            sec_texts.get(k, "") for k in ("work", "projects")
-        ).lower()
-        stuffed = []
-        for e in matched:
-            if e["category"] == "hard" and all(
-                v in skills_text for v in [e["term"].lower()]
-            ) and e["term"].lower() not in evidence_text:
-                stuffed.append(e["term"])
-        if stuffed:
-            out.append({
-                "kind": "stuffing_warning",
-                "title": f"疑似堆砌（不计分，仅提醒）：{len(stuffed)} 个技能词只出现在技能栏"
-                         f"（{ '、'.join(stuffed[:5]) }{'…' if len(stuffed) > 5 else ''}）",
-                "detail": "经历/项目中没有任何这些技能的支撑痕迹。HR 与背调最反感无上下文的"
-                          "技能罗列——用真实经历佐证，或从简历移除。",
-            })
+        advisory = _quantification_advisory(sections)
+        if advisory:
+            out.append(advisory)
+        out += _title_alignment_advisory(sections, job)
+        out += _stuffing_warning(sec_texts, matched)
         return out
 
     @staticmethod
