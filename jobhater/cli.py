@@ -9,7 +9,7 @@ from jobhater import __version__, config
 from jobhater.db import apply_all, connect, current_version
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="job-hater", description="本地求职管理系统")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--data-dir", help="数据目录（默认 ~/.jobhater 或 .jobhater/）")
@@ -49,201 +49,243 @@ def main(argv: list[str] | None = None) -> int:
     p_confirm = sub.add_parser("confirm-applied", help="用户确认已投递（进入投后阶段的唯一入口）")
     p_confirm.add_argument("application_id")
     p_confirm.add_argument("--channel", default=None, help="投递渠道（官网/BOSS/内推…）")
+    return parser.parse_args(argv)
 
-    args = parser.parse_args(argv)
-    if args.data_dir:
-        config.set_data_dir(args.data_dir)
 
-    if args.cmd == "doctor":
-        apply_all()
-        con = connect()
-        try:
-            from jobhater.services.jobs import JobService
+def _print_ingest(stats) -> None:
+    print(
+        f"收到 {stats.received}：入库 {stats.added}，精确去重 {stats.deduped_exact}，"
+        f"近似 {stats.deduped_near}，补全 {stats.enriched}，拒绝 {stats.rejected}"
+    )
 
-            jobs = JobService(con).count()
-            sources = JobService(con).list_sources()
-            print(f"✅ 数据库就绪：{config.db_path()}")
-            print(f"   schema 版本：{current_version(con)}；岗位：{jobs} 条；信源：{len(sources)} 个")
-        finally:
-            con.close()
-        return 0
 
-    if args.cmd == "serve":
-        import uvicorn
-
-        from jobhater.api import create_app
-        from jobhater.observability import uvicorn_json_log_config
-
-        # BC-009：uvicorn access/error 日志并入同一 stderr JSON 流（默认 access 走 stdout 纯文本）
-        uvicorn.run(
-            create_app(), host=args.host, port=args.port,
-            log_level="info", log_config=uvicorn_json_log_config(),
-        )
-        return 0
-
-    if args.cmd == "backup":
-        import shutil
-
-        src = config.db_path()
-        dest_dir = config.exports_dir() / "backups"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / f"jobhater-{__import__('datetime').datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
-        con = connect()
-        try:
-            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # 合并 WAL，得到自洽副本
-        finally:
-            con.close()
-        shutil.copy2(src, dest)
-        print(f"✅ 备份完成：{dest}")
-        return 0
-
-    if args.cmd == "fetch":
-        from jobhater.services.jobs import JobService
-        from jobhater.services.sources import WenkeAdapter
-
-        adapter = WenkeAdapter(companies=args.companies or None)
-        raw = list(adapter.produce())
-        for company, report in adapter.last_fetch_report.items():
-            mark = "✅" if report.ok else "❌"
-            print(f"  {mark} {company}: {report.message}")
-        if args.dry_run:
-            print(f"dry-run：共获取 {len(raw)} 条，未入库")
-            return 0
-        apply_all()
-        con = connect()
-        try:
-            stats = JobService(con).ingest(raw, source_id="wenke")
-            js = JobService(con)
-            ok_any = any(r.ok for r in adapter.last_fetch_report.values())
-            js.record_source_health(
-                "wenke", ok=ok_any,
-                message=adapter.health_check().message,
-            )
-        finally:
-            con.close()
-        print(
-            f"收到 {stats.received}：入库 {stats.added}，精确去重 {stats.deduped_exact}，"
-            f"近似 {stats.deduped_near}，补全 {stats.enriched}，拒绝 {stats.rejected}"
-        )
-        return 0
-
-    if args.cmd == "migrate-v1":
-        from jobhater.migrate_v1 import migrate
-
-        report = migrate(args.old_data_dir, args.db)
-        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
-        return 0
-
+def _cmd_doctor(args) -> int:
     apply_all()
     con = connect()
     try:
-        if args.cmd == "import":
-            from jobhater.services.jobs import JobService
+        from jobhater.services.jobs import JobService
 
-            with open(args.file, encoding="utf-8") as f:
-                data = json.load(f)
-            raw = data if isinstance(data, list) else data.get("jobs")
-            if not isinstance(raw, list):
-                print("❌ JSON 应为岗位数组或含 jobs 键的对象", file=sys.stderr)
-                return 2
-            stats = JobService(con).ingest(raw, source_id=args.source)
-            print(
-                f"收到 {stats.received}：入库 {stats.added}，精确去重 {stats.deduped_exact}，"
-                f"近似 {stats.deduped_near}，补全 {stats.enriched}，拒绝 {stats.rejected}"
-            )
-            for d in stats.details[:10]:
-                print(f"  - [{d['result']}] {d.get('title')} @ {d.get('company')}")
-            return 0
+        jobs = JobService(con).count()
+        sources = JobService(con).list_sources()
+        print(f"✅ 数据库就绪：{config.db_path()}")
+        print(f"   schema 版本：{current_version(con)}；岗位：{jobs} 条；信源：{len(sources)} 个")
+    finally:
+        con.close()
+    return 0
 
-        if args.cmd == "match":
-            from jobhater.services.jobs import JobService
-            from jobhater.services.matching import MatchService
-            from jobhater.services.profile import ProfileService
 
-            ps = ProfileService(con)
-            preset = (
-                ps.get_preset(args.preset) if args.preset else ps.active_preset(args.profile)
-            )
-            if preset is None:
-                print("❌ 该画像没有求职偏好（preset），先在 Web UI 或 API 创建", file=sys.stderr)
-                return 2
-            jobs = JobService(con).search("", statuses=["active"], limit=args.limit or 10**9)
-            outcomes = MatchService(con).rank_jobs(ps.match_view(args.profile), preset, jobs)
-            js = JobService(con)
-            print(f"偏好「{preset.name}」评估 {len(outcomes)} 岗，合格 "
-                  f"{sum(1 for o in outcomes if o.eligible)}：")
-            for o in outcomes[:20]:
-                job = js.get(o.job_id)
-                mark = "✅" if o.eligible else "⛔"
-                rel = f" rel={o.relevance_score:g}" if o.relevance_score is not None else ""
-                print(f"  {mark} {o.rank_score or 0:5.1f}{rel} [{o.verdict}] "
-                      f"{job.title} @ {job.employer_name}（{job.city or '城市未知'}）")
-            return 0
+def _cmd_serve(args) -> int:
+    import uvicorn
 
-        if args.cmd == "paste":
-            from jobhater.services.sources import parse_jd_text
+    from jobhater.api import create_app
+    from jobhater.observability import uvicorn_json_log_config
 
-            text = sys.stdin.read()
-            try:
-                draft = parse_jd_text(text, url=args.url)
-            except ValueError as e:
-                print(f"❌ {e}", file=sys.stderr)
-                return 2
-            if not args.save:
-                print(json.dumps(draft, ensure_ascii=False, indent=2))
-                return 0
-            if not draft.get("title") or not draft.get("company"):
-                print("❌ 草稿缺 title/company，请补全后用 --save 重试", file=sys.stderr)
-                return 2
-            raw = {k: v for k, v in draft.items()
-                   if k not in ("parse_notes", "needs_review_fields")}
-            stats = JobService(con).ingest([raw], source_id="manual")
-            print(f"收到 {stats.received}：入库 {stats.added}，去重 {stats.deduped_exact}")
-            return 0
+    # BC-009：uvicorn access/error 日志并入同一 stderr JSON 流（默认 access 走 stdout 纯文本）
+    uvicorn.run(
+        create_app(), host=args.host, port=args.port,
+        log_level="info", log_config=uvicorn_json_log_config(),
+    )
+    return 0
 
-        if args.cmd == "jobs":
-            from jobhater.services.jobs import JobService as _JS
 
-            jobs = _JS(con).search(args.q, limit=args.limit)
-            for j in jobs:
-                mark = "⏹" if j.status.value == "expired" else " "
-                print(f"  {mark} {j.title} @ {j.employer_name}"
-                      f"（{j.city or '城市未知'} · {j.salary_text or '薪资未标注'}）[{j.id}]")
-            return 0
+def _cmd_backup(args) -> int:
+    import shutil
 
-        if args.cmd == "applications":
-            from jobhater.services.lifecycle import ApplicationService
+    src = config.db_path()
+    dest_dir = config.exports_dir() / "backups"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"jobhater-{__import__('datetime').datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
+    con = connect()
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # 合并 WAL，得到自洽副本
+    finally:
+        con.close()
+    shutil.copy2(src, dest)
+    print(f"✅ 备份完成：{dest}")
+    return 0
 
-            for a in ApplicationService(con).list(args.profile):
-                print(f"  [{a['status']}] {a.get('job_title') or a['job_id']}"
-                      f" @ {a.get('employer_name') or ''} [{a['id']}]")
-            return 0
 
-        if args.cmd == "transition":
-            from jobhater.services.lifecycle import ApplicationService, LifecycleError
+def _cmd_fetch(args) -> int:
+    from jobhater.services.jobs import JobService
+    from jobhater.services.sources import WenkeAdapter
 
-            try:
-                app = ApplicationService(con).transition(
-                    args.application_id, args.status, note=args.note
-                )
-            except LifecycleError as e:
-                print(f"❌ {e}", file=sys.stderr)
-                return 2
-            print(f"✅ 已推进到 {app['status']}")
-            return 0
+    adapter = WenkeAdapter(companies=args.companies or None)
+    raw = list(adapter.produce())
+    for company, report in adapter.last_fetch_report.items():
+        mark = "✅" if report.ok else "❌"
+        print(f"  {mark} {company}: {report.message}")
+    if args.dry_run:
+        print(f"dry-run：共获取 {len(raw)} 条，未入库")
+        return 0
+    apply_all()
+    con = connect()
+    try:
+        stats = JobService(con).ingest(raw, source_id="wenke")
+        js = JobService(con)
+        ok_any = any(r.ok for r in adapter.last_fetch_report.values())
+        js.record_source_health(
+            "wenke", ok=ok_any,
+            message=adapter.health_check().message,
+        )
+    finally:
+        con.close()
+    _print_ingest(stats)
+    return 0
 
-        if args.cmd == "confirm-applied":
-            from jobhater.services.lifecycle import ApplicationService, LifecycleError
 
-            try:
-                app = ApplicationService(con).confirm_applied(
-                    args.application_id, channel=args.channel
-                )
-            except LifecycleError as e:
-                print(f"❌ {e}", file=sys.stderr)
-                return 2
-            print(f"✅ 已记录用户确认投递（applied_at={app.get('applied_at')}）")
-            return 0
+def _cmd_migrate_v1(args) -> int:
+    from jobhater.migrate_v1 import migrate
+
+    report = migrate(args.old_data_dir, args.db)
+    print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def _cmd_import(con, args) -> int:
+    from jobhater.services.jobs import JobService
+
+    with open(args.file, encoding="utf-8") as f:
+        data = json.load(f)
+    raw = data if isinstance(data, list) else data.get("jobs")
+    if not isinstance(raw, list):
+        print("❌ JSON 应为岗位数组或含 jobs 键的对象", file=sys.stderr)
+        return 2
+    stats = JobService(con).ingest(raw, source_id=args.source)
+    _print_ingest(stats)
+    for d in stats.details[:10]:
+        print(f"  - [{d['result']}] {d.get('title')} @ {d.get('company')}")
+    return 0
+
+
+def _cmd_match(con, args) -> int:
+    from jobhater.services.jobs import JobService
+    from jobhater.services.matching import MatchService
+    from jobhater.services.profile import ProfileService
+
+    ps = ProfileService(con)
+    preset = (
+        ps.get_preset(args.preset) if args.preset else ps.active_preset(args.profile)
+    )
+    if preset is None:
+        print("❌ 该画像没有求职偏好（preset），先在 Web UI 或 API 创建", file=sys.stderr)
+        return 2
+    jobs = JobService(con).search("", statuses=["active"], limit=args.limit or 10**9)
+    outcomes = MatchService(con).rank_jobs(ps.match_view(args.profile), preset, jobs)
+    js = JobService(con)
+    print(f"偏好「{preset.name}」评估 {len(outcomes)} 岗，合格 "
+          f"{sum(1 for o in outcomes if o.eligible)}：")
+    for o in outcomes[:20]:
+        job = js.get(o.job_id)
+        mark = "✅" if o.eligible else "⛔"
+        rel = f" rel={o.relevance_score:g}" if o.relevance_score is not None else ""
+        print(f"  {mark} {o.rank_score or 0:5.1f}{rel} [{o.verdict}] "
+              f"{job.title} @ {job.employer_name}（{job.city or '城市未知'}）")
+    return 0
+
+
+def _cmd_paste(con, args) -> int:
+    from jobhater.services.jobs import JobService
+    from jobhater.services.sources import parse_jd_text
+
+    text = sys.stdin.read()
+    try:
+        draft = parse_jd_text(text, url=args.url)
+    except ValueError as e:
+        print(f"❌ {e}", file=sys.stderr)
+        return 2
+    if not args.save:
+        print(json.dumps(draft, ensure_ascii=False, indent=2))
+        return 0
+    if not draft.get("title") or not draft.get("company"):
+        print("❌ 草稿缺 title/company，请补全后用 --save 重试", file=sys.stderr)
+        return 2
+    raw = {k: v for k, v in draft.items()
+           if k not in ("parse_notes", "needs_review_fields")}
+    stats = JobService(con).ingest([raw], source_id="manual")
+    print(f"收到 {stats.received}：入库 {stats.added}，去重 {stats.deduped_exact}")
+    return 0
+
+
+def _cmd_jobs(con, args) -> int:
+    from jobhater.services.jobs import JobService as _JS
+
+    jobs = _JS(con).search(args.q, limit=args.limit)
+    for j in jobs:
+        mark = "⏹" if j.status.value == "expired" else " "
+        print(f"  {mark} {j.title} @ {j.employer_name}"
+              f"（{j.city or '城市未知'} · {j.salary_text or '薪资未标注'}）[{j.id}]")
+    return 0
+
+
+def _cmd_applications(con, args) -> int:
+    from jobhater.services.lifecycle import ApplicationService
+
+    for a in ApplicationService(con).list(args.profile):
+        print(f"  [{a['status']}] {a.get('job_title') or a['job_id']}"
+              f" @ {a.get('employer_name') or ''} [{a['id']}]")
+    return 0
+
+
+def _cmd_transition(con, args) -> int:
+    from jobhater.services.lifecycle import ApplicationService, LifecycleError
+
+    try:
+        app = ApplicationService(con).transition(
+            args.application_id, args.status, note=args.note
+        )
+    except LifecycleError as e:
+        print(f"❌ {e}", file=sys.stderr)
+        return 2
+    print(f"✅ 已推进到 {app['status']}")
+    return 0
+
+
+def _cmd_confirm_applied(con, args) -> int:
+    from jobhater.services.lifecycle import ApplicationService, LifecycleError
+
+    try:
+        app = ApplicationService(con).confirm_applied(
+            args.application_id, channel=args.channel
+        )
+    except LifecycleError as e:
+        print(f"❌ {e}", file=sys.stderr)
+        return 2
+    print(f"✅ 已记录用户确认投递（applied_at={app.get('applied_at')}）")
+    return 0
+
+
+# 不需要共享数据库连接的命令（自管连接或纯转发）
+_EARLY_CMDS = {
+    "doctor": _cmd_doctor,
+    "serve": _cmd_serve,
+    "backup": _cmd_backup,
+    "fetch": _cmd_fetch,
+    "migrate-v1": _cmd_migrate_v1,
+}
+
+# 共享一次 apply_all()+connect() 的命令
+_DB_CMDS = {
+    "import": _cmd_import,
+    "match": _cmd_match,
+    "paste": _cmd_paste,
+    "jobs": _cmd_jobs,
+    "applications": _cmd_applications,
+    "transition": _cmd_transition,
+    "confirm-applied": _cmd_confirm_applied,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.data_dir:
+        config.set_data_dir(args.data_dir)
+    early = _EARLY_CMDS.get(args.cmd)
+    if early is not None:
+        return early(args)
+    apply_all()
+    con = connect()
+    try:
+        return _DB_CMDS[args.cmd](con, args)
     finally:
         con.close()
     return 0
