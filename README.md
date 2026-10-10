@@ -21,6 +21,12 @@ docker compose up --build
 
 浏览器打开 <http://127.0.0.1:8787>。
 
+- 容器以**非 root 用户（uid 10001）**运行，业务数据全部在 `jobhater-data` 卷内；
+- compose 自带 **healthcheck**（容器内 python stdlib 探活 `/api/health` 深度健康检查：
+  DB 连通 / 迁移完整性 / 数据目录可写，任一失败即标记 unhealthy）；
+- 需要自定义数据目录或扩大 API 访问白名单时：复制 `.env.example` 为 `.env`，
+  取消 `docker-compose.yml` 中 `env_file` 段注释后改值（含风险说明，见 SECURITY.md）。
+
 **方式二：Python 直跑**（Python ≥ 3.10；Web 界面需再装 Node ≥ 18 构建一次前端）
 
 ```bash

@@ -20,12 +20,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-      - name: 安装（含测试依赖与 MCP/微信雷达可选组）
-        run: pip install -e ".[dev,mcp,wechat]"
+      - name: 安装（含测试依赖与 MCP/微信雷达可选组，constraints 锁定复现环境）
+        run: pip install -e ".[dev,mcp,wechat]" -c constraints.txt
       - name: Lint（ruff）
-        run: python -m ruff check jobhater tests
-      - name: 测试（pytest 全量）
-        run: python -m pytest tests/ -v
+        run: python -m ruff check jobhater tests scripts
+      - name: 测试（pytest 全量 + 覆盖率门禁 0.80）
+        run: python -m pytest tests/ -v --cov=jobhater --cov-report=term-missing --cov-fail-under=80
 
   frontend:
     name: 前端（Node ${{ matrix.node }}）
@@ -58,9 +58,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev]" -c constraints.txt
       - name: schema 迁移原子性/幂等 + v1 迁移往返
-        run: python -m pytest tests/test_db_and_textproc.py tests/test_sources_and_migration.py -v
+        run: python -m pytest tests/test_db_and_textproc.py tests/test_sources_and_migration.py -v --no-cov
 
   perf-canary:
     name: 性能金丝雀（benchmark 宽松阈值，防 10x 级回退）
@@ -71,7 +71,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev]" -c constraints.txt
       # 共享 runner 噪声大：阈值放宽到只拦量级级回退（本地精确跑法见 docs/PERFORMANCE.md）
       - name: benchmark 2000 岗（ingest≥40/s、检索P95<150ms）
         run: python scripts/benchmark.py --jobs 2000 --seed 7 --min-ingest-rate 40 --max-search-p95-ms 150
@@ -85,16 +85,59 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev]" -c constraints.txt
       # 22 个标注用例：gate 全覆盖+同义组/硬域封顶/薪资倒挂/四档结论/交叉校验。
       # 引擎语义变更必须同步重标注 tests/golden/matching_golden.json（文件锁 engine_version）
       - name: 黄金集（engine_version 锁定）
-        run: python -m pytest tests/test_matching_golden.py -v
+        run: python -m pytest tests/test_matching_golden.py -v --no-cov
+
+  complexity-gate:
+    name: 圈复杂度门禁（单函数≤12 · radon/xenon）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]" -c constraints.txt
+      # 数值门禁（radon 引擎，等价规格 --max-absolute 12）：xenon 的 -b 只接受
+      # rank 字母且粒度到不了 12，字母阈值由 xenon 负责模块均值(B)/总体均值(A)
+      - name: 单函数最大圈复杂度 ≤ 12
+        run: python scripts/check_complexity.py jobhater
+      - name: 模块均值 rank ≤ B · 总体均值 rank ≤ A
+        run: python -m xenon --max-modules B --max-average A jobhater
+
+  dependency-audit:
+    name: 依赖漏洞审计（pip-audit，0 已知漏洞）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      # runner 自带 pip 可能带未修复的自体漏洞（曾实测 PYSEC-2026 系列），先升级再审计
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev,mcp,wechat]" -c constraints.txt
+      - name: pip-audit（全量解析闭包，含可选组）
+        run: python -m pip_audit --progress-spinner off
 
   docker:
-    name: Docker 镜像构建
+    name: Docker 构建 + compose 冒烟（healthy / 非 root / metrics）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: 构建镜像（多阶段：node 构建前端 → python 运行时）
         run: docker build -t job-hater:ci .
+      - name: compose 起栈并等待健康检查（stdlib urllib 探活 /api/health）
+        run: docker compose up --build -d --wait --wait-timeout 120
+      - name: 非 root uid 10001 断言
+        run: test "$(docker compose exec -T job-hater id -u)" = "10001"
+      - name: 深度健康检查 + /metrics 探活断言
+        run: |
+          test "$(docker inspect --format '{{.State.Health.Status}}' $(docker compose ps -q job-hater))" = "healthy"
+          curl -sf http://127.0.0.1:8787/api/metrics | grep -q http_requests_total
+      - name: 收栈（含卷）
+        if: always()
+        run: docker compose down -v --remove-orphans

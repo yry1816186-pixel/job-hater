@@ -2,6 +2,33 @@
 
 格式遵循 Keep a Changelog；版本遵循语义化版本（SEMVER）。
 
+## [Unreleased] - 工程质量加固批次（Phase C）
+
+质量门禁与部署加固：四道新门禁进 CI，容器按非 root 运行并真探活。
+
+### Added
+- **覆盖率门禁**：pytest-cov 全包行覆盖 ≥ 0.80 进 CI backend 六分片
+  （`--cov-fail-under=80`；基线实测 82%，按缺口回填 19 个路由域用例后 85.4%）。
+- **圈复杂度门禁**：radon 引擎单函数最大圈复杂度 ≤ 12
+  （`scripts/check_complexity.py`；xenon 只接受 rank 字母、粒度到不了数值 12，
+  模块均值 rank ≤ B 与总体均值 rank ≤ A 两道由 xenon 负责）——
+  治理存量 39 个超限函数/方法（最高 86），全部按提取助手函数重构，
+  全量测试 / OpenAPI 快照 / 匹配黄金集 / 性能金丝雀零回归。
+- **依赖审计门禁**：pip-audit CI 独立 job（`.[dev,mcp,wechat]` 全解析闭包，0 已知漏洞）。
+- **依赖锁定**：pip-compile 生成 `constraints.txt` 锁定 CI/开发环境
+  （pyproject 保持 `>=` 下界不强加库消费者；numpy/rpds-py 按解释器版本
+  marker 双分支锁，3.10 兼容线经 PyPI 元数据核实）。
+- **compose healthcheck**：容器内 python stdlib urllib 探活 `/api/health`
+  （深度健康检查：DB 连通/迁移完整/数据目录可写），`docker compose up --wait`
+  即等健康；CI docker job 追加 healthy + uid 10001 + `/metrics` 三断言冒烟。
+- **`.env.example`**：`JOBHATER_DATA` / `JOBHATER_ALLOWED_HOSTS` 逐项注释样例。
+
+### Changed
+- **容器非 root**：运行阶段 `useradd --system --uid 10001 jobhater` + chown `/app` `/data`
+  + `USER jobhater`（named volume 首挂从镜像继承属主）。
+- **CI**：既有 job 的 `pip install` 全部加 `-c constraints.txt`；backend 测试命令
+  挂覆盖率门禁；子集测试 job 加 `--no-cov` 不被子集覆盖率误伤。
+
 ## [3.2.0] - 2026-09-22
 
 微信本地数据源批次：新增「微信招聘雷达」，自动检测本机微信 4.x（Windows 桌面版）
