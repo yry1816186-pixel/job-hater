@@ -162,6 +162,24 @@ def _sender_as_company(sender_name: str) -> str | None:
     return None
 
 
+def _card_title_company(text: str) -> str | None:
+    m = CARD_TITLE_RE.search(text)
+    if not m:
+        return None
+    name = m.group(1).strip()
+    if 2 <= len(name) <= 24 and not name.startswith("http"):
+        return name
+    return None
+
+
+def _suffix_company(text: str) -> str | None:
+    m = COMPANY_SUFFIX_RE.search(text)
+    if not m:
+        return None
+    name = (m.group(1) or m.group(2) or "").strip()
+    return name if 2 <= len(name) <= 40 else None
+
+
 def extract_company(text: str, sender_name: str | None = None) -> tuple[str | None, str | None]:
     """抽取公司名。优先标签行，其次裸名词典/后缀模式。返回 (公司名, 依据)。"""
     if m := LABEL_COMPANY_RE.search(text):
@@ -170,14 +188,9 @@ def extract_company(text: str, sender_name: str | None = None) -> tuple[str | No
             return name, "标签行"
     if brand := next((b for b in _BRANDS_BY_LEN if b in text), None):
         return brand, "企业名词典"
-    if m := CARD_TITLE_RE.search(text):
-        name = m.group(1).strip()
-        if 2 <= len(name) <= 24 and not name.startswith("http"):
-            return name, "卡片标题模式"
-    if m := COMPANY_SUFFIX_RE.search(text):
-        name = (m.group(1) or m.group(2) or "").strip()
-        if 2 <= len(name) <= 40:
-            return name, "公司后缀模式"
+    for detect, reason in ((_card_title_company, "卡片标题模式"), (_suffix_company, "公司后缀模式")):
+        if name := detect(text):
+            return name, reason
     # 公众号/发送者昵称兜底：如「XX科技招聘」（群名已过滤）
     if sender_name:
         if name := _sender_as_company(sender_name):

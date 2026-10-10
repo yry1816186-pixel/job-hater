@@ -13,6 +13,7 @@ https://github.com/andylove-me/wenke-radar 与 docs/THIRD_PARTY_NOTICES.md），
 """
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Iterable
 from datetime import datetime
@@ -23,6 +24,7 @@ from jobhater.services.sources.base import HealthReport
 PAGE_INTERVAL_S = 1.2  # 分页间隔：礼貌抓取
 MAX_PAGES = 30
 TIMEOUT_S = 15
+_PROJECT_URL_RE = re.compile(r"https://(campus(?:\.game)?\.163\.com)/app/job/position\?id=(\d+)")
 
 
 def _ms_to_date(ts) -> str | None:
@@ -40,6 +42,25 @@ def _ms_to_date(ts) -> str | None:
 
 def fetch_mihoyo(get: Callable, post: Callable) -> list[dict[str, Any]]:
     """米哈游校招：POST ats.openout.mihoyo.com/ats-portal/v1/job/list（渠道1=校招）。"""
+    raw = []
+    for it in _mihoyo_items(post):
+        jid = str(it.get("id") or "")
+        addr = "、".join(
+            a.get("addressDetail") or "" for a in (it.get("addressDetailList") or [])
+            if isinstance(a, dict)
+        )
+        raw.append({
+            "source_job_id": jid,
+            "title": (it.get("title") or "").strip(),
+            "company": "米哈游",
+            "city": addr or None,
+            "keywords": [p for p in (it.get("projectName"), it.get("jobNature")) if p],
+            "url": f"https://jobs.mihoyo.com/#/campus/position/{jid}",
+        })
+    return raw
+
+
+def _mihoyo_items(post: Callable) -> list[dict]:
     url = "https://ats.openout.mihoyo.com/ats-portal/v1/job/list"
     headers = {
         "Content-Type": "application/json",
@@ -61,28 +82,27 @@ def fetch_mihoyo(get: Callable, post: Callable) -> list[dict[str, Any]]:
             break
         page += 1
         time.sleep(PAGE_INTERVAL_S)
-    raw = []
-    for it in out:
-        jid = str(it.get("id") or "")
-        addr = "、".join(
-            a.get("addressDetail") or "" for a in (it.get("addressDetailList") or [])
-            if isinstance(a, dict)
-        )
-        raw.append({
-            "source_job_id": jid,
-            "title": (it.get("title") or "").strip(),
-            "company": "米哈游",
-            "city": addr or None,
-            "keywords": [p for p in (it.get("projectName"), it.get("jobNature")) if p],
-            "url": f"https://jobs.mihoyo.com/#/campus/position/{jid}",
-        })
-    return raw
+    return out
 
 
 def fetch_baidu(get: Callable, post: Callable) -> list[dict[str, Any]]:
     """百度校招：先 GET 列表页拿 Cookie，再 POST getPostListNew（form）。"""
     host = "https://talent.baidu.com"
     get(f"{host}/jobs/list", headers={"Referer": host})
+    raw = []
+    for it in _baidu_items(post, host):
+        raw.append({
+            "source_job_id": str(it.get("postId") or it.get("jobId") or ""),
+            "title": (it.get("name") or "").strip(),
+            "company": "百度",
+            "keywords": [it.get("orgName")] if it.get("orgName") else [],
+            "url": f"{host}/jobs/detail?jobId={it.get('jobId', '')}",
+            "published_at": _ms_to_date(it.get("publishDate")),
+        })
+    return raw
+
+
+def _baidu_items(post: Callable, host: str) -> list[dict]:
     url = f"{host}/httservice/getPostListNew"
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -106,70 +126,63 @@ def fetch_baidu(get: Callable, post: Callable) -> list[dict[str, Any]]:
             break
         page += 1
         time.sleep(PAGE_INTERVAL_S)
-    raw = []
-    for it in out:
-        raw.append({
-            "source_job_id": str(it.get("postId") or it.get("jobId") or ""),
-            "title": (it.get("name") or "").strip(),
-            "company": "百度",
-            "keywords": [it.get("orgName")] if it.get("orgName") else [],
-            "url": f"{host}/jobs/detail?jobId={it.get('jobId', '')}",
-            "published_at": _ms_to_date(it.get("publishDate")),
-        })
-    return raw
+    return out
 
 
 def fetch_netease(get: Callable, post: Callable) -> list[dict[str, Any]]:
     """网易校招：先发现全部在招项目，再逐项目翻页。新校招季免改码。"""
-    import re
-
     nav = get(
         "https://campus.163.com/api/campuspc/project/navigation/list", timeout=TIMEOUT_S
     ).json()
-    project_re = re.compile(r"https://(campus(?:\.game)?\.163\.com)/app/job/position\?id=(\d+)")
     projects: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str]] = set()
-
-    def walk(nodes):
-        for node in nodes or []:
-            m = project_re.match(node.get("link") or "")
-            if m:
-                key = (m.group(1), m.group(2))
-                if key not in seen:
-                    seen.add(key)
-                    projects.append((m.group(1), m.group(2), node.get("title") or ""))
-            walk(node.get("children"))
-
-    walk(nav.get("data"))
+    _walk_projects(nav.get("data"), projects, set())
     out = []
     for domain, project_id, project_name in projects:
-        page = 1
-        while page <= MAX_PAGES:
-            url = (
-                f"https://{domain}/api/campuspc/position/getJobList"
-                f"?pageSize=20&currentPage={page}&projectId={project_id}"
-            )
-            try:
-                data = get(url, timeout=TIMEOUT_S).json()
-            except Exception:  # 单项目失败不拖垮其它项目（wenke 同款策略）
-                break
-            items = (data.get("data") or {}).get("list") or []
-            if not items:
-                break
-            for it in items:
-                out.append({
-                    "source_job_id": str(it.get("postId") or it.get("id") or ""),
-                    "title": (it.get("name") or it.get("title") or "").strip(),
-                    "company": "网易",
-                    "city": (it.get("workPlaceName") or "").replace("-", "") or None,
-                    "keywords": [project_name] if project_name else [],
-                    "url": f"https://{domain}/app/job/position?id={project_id}",
-                    "published_at": _ms_to_date(it.get("publishTime") or it.get("startTime")),
-                })
-            if len(items) < 20:
-                break
-            page += 1
-            time.sleep(PAGE_INTERVAL_S)
+        for it in _netease_project_items(get, domain, project_id):
+            out.append({
+                "source_job_id": str(it.get("postId") or it.get("id") or ""),
+                "title": (it.get("name") or it.get("title") or "").strip(),
+                "company": "网易",
+                "city": (it.get("workPlaceName") or "").replace("-", "") or None,
+                "keywords": [project_name] if project_name else [],
+                "url": f"https://{domain}/app/job/position?id={project_id}",
+                "published_at": _ms_to_date(it.get("publishTime") or it.get("startTime")),
+            })
+    return out
+
+
+def _walk_projects(nodes, projects: list, seen: set) -> None:
+    """递归收集导航树里的项目链接（host, project_id, title），按 (host,id) 去重。"""
+    for node in nodes or []:
+        m = _PROJECT_URL_RE.match(node.get("link") or "")
+        if m:
+            key = (m.group(1), m.group(2))
+            if key not in seen:
+                seen.add(key)
+                projects.append((m.group(1), m.group(2), node.get("title") or ""))
+        _walk_projects(node.get("children"), projects, seen)
+
+
+def _netease_project_items(get: Callable, domain: str, project_id: str) -> list[dict]:
+    out = []
+    page = 1
+    while page <= MAX_PAGES:
+        url = (
+            f"https://{domain}/api/campuspc/position/getJobList"
+            f"?pageSize=20&currentPage={page}&projectId={project_id}"
+        )
+        try:
+            data = get(url, timeout=TIMEOUT_S).json()
+        except Exception:  # 单项目失败不拖垮其它项目（wenke 同款策略）
+            break
+        items = (data.get("data") or {}).get("list") or []
+        if not items:
+            break
+        out.extend(items)
+        if len(items) < 20:
+            break
+        page += 1
+        time.sleep(PAGE_INTERVAL_S)
     return out
 
 
