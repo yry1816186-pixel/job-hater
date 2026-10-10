@@ -219,20 +219,26 @@ def _scan_account(root: Path) -> WeChatAccount:
         folder = folder_name if isinstance(folder_name, Path) else storage / folder_name
         if not folder.is_dir():
             continue
-        target: list[Path] = getattr(acc, attr)
-        for db in sorted(folder.glob("*.db")):
-            if db.name.endswith(("-wal", "-shm")):
-                continue
-            if attr == "biz_dbs" and not db.name.startswith("biz_message"):
-                continue
-            if attr == "message_dbs" and db.name.startswith(("biz_message", "media")):
-                continue
-            try:
-                acc.total_db_bytes += db.stat().st_size
-                target.append(db)
-            except OSError:
-                continue
+        acc.total_db_bytes += _collect_dbs(folder, attr, getattr(acc, attr))
     return acc
+
+
+def _collect_dbs(folder: Path, attr: str, target: list[Path]) -> int:
+    """把目录内合格的 .db 收进 target，返回累计字节数（stat 失败的跳过且不计入）。"""
+    total = 0
+    for db in sorted(folder.glob("*.db")):
+        if db.name.endswith(("-wal", "-shm")):
+            continue
+        if attr == "biz_dbs" and not db.name.startswith("biz_message"):
+            continue
+        if attr == "message_dbs" and db.name.startswith(("biz_message", "media")):
+            continue
+        try:
+            total += db.stat().st_size
+        except OSError:
+            continue
+        target.append(db)
+    return total
 
 
 # ---------------------------------------------------------------- 进程枚举

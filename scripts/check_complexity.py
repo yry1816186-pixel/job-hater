@@ -30,13 +30,14 @@ MAX_MODULE_AVG = 10.0
 MAX_TOTAL_AVG = 5.0
 
 
-def check(path: Path) -> tuple[list[str], float, float]:
-    """返回（超限明细，模块均值最大值，全包平均复杂度）。"""
+def check(path: Path) -> tuple[list[str], float, float, int]:
+    """返回（超限明细，模块均值最大值，全包平均复杂度，扫描文件数）。"""
     offenders: list[str] = []
     module_avgs: list[float] = []
     total_cc = 0
     total_blocks = 0
-    for py in sorted(path.rglob("*.py")):
+    files = [path] if path.is_file() else sorted(path.rglob("*.py"))
+    for py in files:
         # cc_visit 平铺结果已含类方法（Function 且 classname 非空），
         # 无需再下钻 Class.methods（否则方法被双计）。
         blocks = list(cc_visit(py.read_text(encoding="utf-8")))
@@ -51,7 +52,7 @@ def check(path: Path) -> tuple[list[str], float, float]:
                 offenders.append(f"{py.as_posix()}:{b.lineno} {kind} {b.name} cc={b.complexity}")
     worst_module_avg = max(module_avgs, default=0.0)
     total_avg = total_cc / total_blocks if total_blocks else 0.0
-    return offenders, worst_module_avg, total_avg
+    return offenders, worst_module_avg, total_avg, len(files)
 
 
 def main() -> int:
@@ -59,7 +60,7 @@ def main() -> int:
     parser.add_argument("path", nargs="?", default="jobhater", help="待检查目录（默认 jobhater/）")
     args = parser.parse_args()
 
-    offenders, worst_module_avg, total_avg = check(Path(args.path))
+    offenders, worst_module_avg, total_avg, n_files = check(Path(args.path))
     failed = False
     if offenders:
         failed = True
@@ -70,7 +71,8 @@ def main() -> int:
         failed = True
         print(f"[complexity] 最差模块平均圈复杂度 {worst_module_avg:.2f} > {MAX_MODULE_AVG:.0f}"
               "（等价 xenon --max-modules B）")
-    if total_avg > MAX_TOTAL_AVG:
+    if n_files > 1 and total_avg > MAX_TOTAL_AVG:
+        # 全包均值是包级门禁，单文件抽查时不适用（单文件均值天然偏差大）
         failed = True
         print(f"[complexity] 全包平均圈复杂度 {total_avg:.2f} > {MAX_TOTAL_AVG:.0f}"
               "（等价 xenon --max-average A）")

@@ -111,35 +111,28 @@ class StatsService:
         """按 ISO 周聚合：新投递/面试安排/事件数。"""
         start = dt.date.today() - dt.timedelta(days=weeks * 7)
         p = profile_id
+        app_suffix = " AND profile_id=?" if p else ""
+        join_suffix = " AND a.profile_id=?" if p else ""
+        params = (start.isoformat(), p) if p else (start.isoformat(),)
         apps = self.con.execute(
-            "SELECT created_at FROM applications WHERE created_at >= ?"
-            + (" AND profile_id=?" if p else ""),
-            ((start.isoformat(), p) if p else (start.isoformat(),)),
+            "SELECT created_at FROM applications WHERE created_at >= ?" + app_suffix,
+            params,
         ).fetchall()
         ivs = self.con.execute(
             """SELECT i.scheduled_at FROM interviews i JOIN applications a ON a.id=i.application_id
-               WHERE i.scheduled_at >= ?""" + (" AND a.profile_id=?" if p else ""),
-            ((start.isoformat(), p) if p else (start.isoformat(),)),
+               WHERE i.scheduled_at >= ?""" + join_suffix,
+            params,
         ).fetchall()
         events = self.con.execute(
             """SELECT e.occurred_at FROM application_events e
                JOIN applications a ON a.id=e.application_id
-               WHERE e.occurred_at >= ?""" + (" AND a.profile_id=?" if p else ""),
-            ((start.isoformat(), p) if p else (start.isoformat(),)),
+               WHERE e.occurred_at >= ?""" + join_suffix,
+            params,
         ).fetchall()
         buckets: dict[str, dict] = {}
-        for r in apps:
-            k = _iso_week_key(r["created_at"])
-            if k:
-                buckets.setdefault(k, _empty_week(k))["applications"] += 1
-        for r in ivs:
-            k = _iso_week_key(r["scheduled_at"])
-            if k:
-                buckets.setdefault(k, _empty_week(k))["interviews"] += 1
-        for r in events:
-            k = _iso_week_key(r["occurred_at"])
-            if k:
-                buckets.setdefault(k, _empty_week(k))["events"] += 1
+        _tally(apps, "created_at", "applications", buckets)
+        _tally(ivs, "scheduled_at", "interviews", buckets)
+        _tally(events, "occurred_at", "events", buckets)
         return [buckets[k] for k in sorted(buckets)]
 
     def health(self, profile_id: str | None = None) -> dict:
@@ -274,6 +267,14 @@ class StatsService:
 
 def _empty_week(key: str) -> dict:
     return {"week": key, "applications": 0, "interviews": 0, "events": 0}
+
+
+def _tally(rows: list, column: str, field: str, buckets: dict[str, dict]) -> None:
+    """把一列时间戳按 ISO 周累加进对应计数桶（无周键的行跳过）。"""
+    for r in rows:
+        k = _iso_week_key(r[column])
+        if k:
+            buckets.setdefault(k, _empty_week(k))[field] += 1
 
 
 def _iso_week_key(v: str | None) -> str | None:

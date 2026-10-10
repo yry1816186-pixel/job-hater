@@ -53,6 +53,30 @@ _REVIEW_SCHEMA: dict = {
 }
 
 
+def _unanswered_trailing(turns: list[dict]) -> int:
+    """未接问题：结尾连续的 interviewer 轮（问了但没答）。"""
+    unanswered = 0
+    for t in reversed(turns):
+        if t["role"] == "interviewer":
+            unanswered += 1
+        else:
+            break
+    return unanswered
+
+
+def _duration_minutes(s, turns: list[dict]) -> int | None:
+    """会话时长（分钟，向下取整）；起点/终点缺失或格式非法返回 None。"""
+    end_ref = s.ended_at or (turns[-1]["at"] if turns else None)
+    if not (s.started_at and end_ref):
+        return None
+    try:
+        start = dt.datetime.fromisoformat(s.started_at.replace("Z", "+00:00"))
+        end = dt.datetime.fromisoformat(end_ref.replace("Z", "+00:00"))
+        return max(int((end - start).total_seconds() // 60), 0)
+    except ValueError:
+        return None
+
+
 class InterviewKitError(ValueError):
     """非法练习器操作（会话不存在、已结束、角色非法等）。"""
 
@@ -148,35 +172,19 @@ class InterviewKitService:
         questions = [t for t in turns if t["role"] == "interviewer"]
         answers = [t for t in turns if t["role"] == "candidate"]
         lengths = [len(t["content"]) for t in answers]
-        # 未接问题：结尾连续的 interviewer 轮（问了但没答）
-        unanswered = 0
-        for t in reversed(turns):
-            if t["role"] == "interviewer":
-                unanswered += 1
-            else:
-                break
-        end_ref = s.ended_at or (turns[-1]["at"] if turns else None)
-        duration_min: int | None = None
-        if s.started_at and end_ref:
-            try:
-                start = dt.datetime.fromisoformat(s.started_at.replace("Z", "+00:00"))
-                end = dt.datetime.fromisoformat(end_ref.replace("Z", "+00:00"))
-                duration_min = max(int((end - start).total_seconds() // 60), 0)
-            except ValueError:
-                duration_min = None
         return {
             "session_id": s.id,
             "ended": bool(s.ended_at),
             "turns": len(turns),
             "questions": len(questions),
             "answers": len(answers),
-            "unanswered_trailing": unanswered,
+            "unanswered_trailing": _unanswered_trailing(turns),
             "answer_chars": {
                 "avg": round(sum(lengths) / len(lengths), 1) if lengths else 0,
                 "min": min(lengths) if lengths else 0,
                 "max": max(lengths) if lengths else 0,
             },
-            "duration_min": duration_min,
+            "duration_min": _duration_minutes(s, turns),
         }
 
     # ---------- 复盘 ----------

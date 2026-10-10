@@ -67,6 +67,17 @@ def _origin_allowed(origin: str, allowed_hosts: frozenset[str]) -> bool:
     return False
 
 
+def _first_disallowed_origin(headers: list, allowed_hosts: frozenset[str]) -> str | None:
+    """返回第一个不允许的 Origin；无 Origin 头或全部合法时返回 None。"""
+    for k, v in headers:
+        if k != b"origin":
+            continue
+        origin = v.decode("latin-1")
+        if not _origin_allowed(origin, allowed_hosts):
+            return origin
+    return None
+
+
 async def _forbidden(send: Send, detail: str, **context: str) -> None:
     logger.warning("security.reject", extra={"detail": detail, **context})
     body = json.dumps({"detail": detail}).encode("utf-8")
@@ -128,14 +139,13 @@ class HostOriginMiddleware:
             )
             return
         if method.upper() in _WRITE_METHODS and path.startswith("/api/"):
-            origins = [v.decode("latin-1") for k, v in headers if k == b"origin"]
-            bad = [o for o in origins if not _origin_allowed(o, self.allowed_hosts)]
-            if bad:
+            bad = _first_disallowed_origin(headers, self.allowed_hosts)
+            if bad is not None:
                 await _forbidden(
                     send,
                     "origin not allowed",
                     reason="origin_not_allowed",
-                    origin=bad[0],
+                    origin=bad,
                     method=method,
                     path=path,
                 )

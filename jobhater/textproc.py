@@ -43,6 +43,14 @@ def tokenize_for_fts(text: str | None) -> str:
         return ""
     if _JIEBA_READY:
         return " ".join(tok.strip() for tok in jieba.cut_for_search(t) if tok.strip())
+    tokens = _fallback_tokens(t)
+    # bigram 相邻合成（单字 token 仍保留，保证单字查询可命中）
+    bigrams = [a + b for a, b in zip(tokens, tokens[1:], strict=False)]
+    return " ".join(tokens + bigrams)
+
+
+def _fallback_tokens(t: str) -> list[str]:
+    """jieba 不可用时的兜底切分：CJK 单字成 token，ASCII 连续字母数字成词。"""
     tokens: list[str] = []
     buf = ""
     for ch in t:
@@ -59,9 +67,7 @@ def tokenize_for_fts(text: str | None) -> str:
                 buf = ""
     if buf:
         tokens.append(buf)
-    # bigram 相邻合成（单字 token 仍保留，保证单字查询可命中）
-    bigrams = [a + b for a, b in zip(tokens, tokens[1:], strict=False)]
-    return " ".join(tokens + bigrams)
+    return tokens
 
 
 def fts_query(terms: list[str], *, joiner: str = " AND ") -> str:
