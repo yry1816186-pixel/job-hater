@@ -66,160 +66,189 @@ def _date(v) -> str | None:
     return s[:10] if len(s) >= 7 else None
 
 
+def _migrate_evidence(ps, pid: str, v1p: dict) -> dict[str, str]:
+    """v1 evidence_index → v2 证据条目，返回 旧ID → 新ID 映射。"""
+    ev_id_map: dict[str, str] = {}
+    for old_ev_id, text in v1p.get("evidence_index", {}).items():
+        if old_ev_id.startswith("_"):  # _source_files 等是元数据键，不是证据
+            continue
+        ev = ps.add_evidence(
+            pid, str(text), source_kind=EvidenceSourceKind.PASTE,
+            normalized_fact=str(text)[:200], user_confirmed=True,
+            fact_type=_infer_fact_type(str(text)),
+        )
+        ev_id_map[old_ev_id] = ev.id
+    return ev_id_map
+
+
+def _migrate_education(ps, pid: str, v1p: dict, ev_id_map: dict) -> None:
+    ev_index: dict[str, str] = v1p.get("evidence_index", {})
+    for e in v1p.get("education", []):
+        school = e.get("school", "")
+        gpa_val, gpa_note = _parse_gpa(e.get("gpa"))
+        edu_ev = [
+            ev_id_map[old_id]
+            for old_id, text in ev_index.items()
+            if old_id in ev_id_map and school and school in str(text)
+        ]
+        ps.add_education(
+            pid, school=school,
+            degree=e.get("degree"), major=e.get("major"),
+            start_date=_date(e.get("start")), end_date=_date(e.get("end")),
+            gpa=gpa_val, gpa_note=gpa_note,
+            evidence_ids=edu_ev,
+        )
+
+
+def _migrate_skills(ps, pid: str, v1p: dict, ev_id_map: dict) -> None:
+    for s in v1p.get("skills", []):
+        ps.add_skill(
+            pid, s.get("name", ""),
+            level=_LEVEL_MAP.get(str(s.get("level", "")), None),
+            aliases=[], evidence_ids=[ev_id_map[x] for x in s.get("evidence", []) if x in ev_id_map],
+        )
+
+
+def _migrate_experiences(ps, pid: str, v1p: dict, ev_id_map: dict) -> None:
+    ev_map_v1: dict[str, str] = v1p.get("experience_ev_map", {})
+    for x in v1p.get("experiences", []):
+        # v1 条目自带 name + highlights（正文亮点），v2 无专用列 → 合并进 description
+        desc_parts: list[str] = []
+        if x.get("name"):
+            desc_parts.append(str(x["name"]))
+        for h in x.get("highlights", []) or []:
+            desc_parts.append(str(h))
+        if x.get("description"):
+            desc_parts.append(str(x["description"]))
+        old_ev_ids = list(x.get("evidence", []))
+        mapped = ev_map_v1.get(x.get("id"))
+        if mapped and mapped not in old_ev_ids:
+            old_ev_ids.append(mapped)
+        ps.add_experience(
+            pid, employer=x.get("employer", x.get("org", "")),
+            title=x.get("title", x.get("role", "")),
+            kind=x.get("kind", "internship" if x.get("is_internship") else "full_time"),
+            start_date=_date(x.get("start")), end_date=_date(x.get("end")),
+            description="\n".join(desc_parts) or None,
+            tags=list(x.get("tags", [])),
+            evidence_ids=[ev_id_map[t] for t in old_ev_ids if t in ev_id_map],
+        )
+
+
+def _migrate_awards(ps, pid: str, v1p: dict) -> None:
+    for a in v1p.get("awards", []) + v1p.get("honors", []):
+        if isinstance(a, dict):
+            year = a.get("year")
+            ps.add_award(
+                pid, name=a.get("name", a.get("title", "")),
+                issuer=a.get("issuer"), date=_date(a.get("date")) or (str(year) if year else None),
+                level=a.get("level"), description=a.get("work"),
+            )
+
+
+def _migrate_prefs(ps, pid: str, v1p: dict) -> None:
+    prefs = v1p.get("preferences", {})
+    if not prefs:
+        return
+    ps.create_preset(
+        pid, "迁移的求职偏好（v1）",
+        target_roles=list(prefs.get("target_roles", [])),
+        target_cities=list(prefs.get("target_cities", [])),
+        salary_min_k=prefs.get("salary_min_k"),
+        remote_ok=bool(prefs.get("remote_ok", False)),
+    )
+    ps.activate_preset(pid, ps.list_presets(pid)[0].id)
+
+
+def _migrate_profile(ps, profile_file: Path, report: dict) -> None:
+    if not profile_file.exists():
+        return
+    v1p = json.loads(profile_file.read_text(encoding="utf-8"))
+    identity = v1p.get("identity", {})
+    name = identity.get("name") or identity.get("display_name") or "迁移用户"
+    profile = ps.create_profile(
+        name, headline=identity.get("headline"),
+        phone=identity.get("phone"), email=identity.get("email"),
+    )
+    pid = profile.id
+    ev_id_map = _migrate_evidence(ps, pid, v1p)
+    report["profile"] = {
+        "id": pid, "name": name,
+        "evidence_migrated": len(ev_id_map),
+    }
+    _migrate_education(ps, pid, v1p, ev_id_map)
+    _migrate_skills(ps, pid, v1p, ev_id_map)
+    _migrate_experiences(ps, pid, v1p, ev_id_map)
+    _migrate_awards(ps, pid, v1p)
+    _migrate_prefs(ps, pid, v1p)
+
+
+def _migrate_jobs(con, jobs_file: Path, report: dict) -> None:
+    if not jobs_file.exists():
+        return
+    v1j = json.loads(jobs_file.read_text(encoding="utf-8"))
+    raw_jobs = []
+    rejected_ids: set[str] = set()
+    rejected_reasons: dict[str, str] = {}
+    for j in v1j.get("jobs", []):
+        old_id = str(j.get("id") or "")
+        raw = {
+            "title": j.get("title"), "company": j.get("company"),
+            "city": j.get("city"), "salary": j.get("salary"),
+            "salary_min_k": j.get("salary_min_k"), "salary_max_k": j.get("salary_max_k"),
+            "experience_required": j.get("experience_required"),
+            "education_required": j.get("education_required"),
+            "description": j.get("description"),
+            "keywords": j.get("keywords") or [],
+            "url": j.get("url"), "published_at": j.get("published_at"),
+            "deadline": j.get("deadline"),
+            "source_job_id": old_id or None,
+        }
+        if j.get("status") == "rejected":
+            rejected_ids.add(old_id)
+            rejected_reasons[old_id] = j.get("reject_reason") or "v1 过滤规则拒绝"
+        raw_jobs.append(raw)
+    stats = JobService(con).ingest(raw_jobs, source_id="v1_migration")
+    # v1 拒绝的岗位按原状态标注（透明可查）
+    if rejected_ids:
+        from jobhater.db.connection import transaction
+
+        with transaction(con):
+            for r in con.execute(
+                "SELECT id, source_job_id FROM job_postings WHERE source_id='v1_migration'"
+            ).fetchall():
+                sid = r["source_job_id"]
+                if sid in rejected_ids:
+                    con.execute(
+                        "UPDATE job_postings SET status='rejected', reject_reason=? WHERE id=?",
+                        (f"v1迁移保留：{rejected_reasons.get(sid, '')}", r["id"]),
+                    )
+    report["jobs"] = stats.model_dump()
+    report["jobs"]["v1_rejected_preserved"] = len(rejected_ids)
+
+
+def _migrate_apps_note(apps_file: Path, report: dict) -> None:
+    if not apps_file.exists():
+        return
+    v1a = json.loads(apps_file.read_text(encoding="utf-8"))
+    n_apps = len(v1a.get("applications", []))
+    n_black = len(v1a.get("blacklist", []))
+    report["notes"].append(
+        f"v1 投递记录 {n_apps} 条未迁移（v2 语义重建，请重新建立投递跟踪）；"
+        f"v1 blacklist {n_black} 条不迁移（'已投递拉黑公司'语义已废除，见 §15）"
+    )
+
+
 def migrate(old_data_dir: Path | str, db_path: Path | str | None = None) -> dict:
     old = Path(old_data_dir)
-    profile_file = old / "profile" / "profile.json"
-    jobs_file = old / "jobs" / "jobs.json"
-    apps_file = old / "applications.json"
     report: dict = {"profile": None, "jobs": None, "notes": []}
 
     con = connect(db_path) if db_path else connect()
     try:
         apply_all(db_path) if db_path else apply_all()
-        ps = ProfileService(con)
-
-        # ---------- 画像 ----------
-        if profile_file.exists():
-            v1p = json.loads(profile_file.read_text(encoding="utf-8"))
-            identity = v1p.get("identity", {})
-            name = identity.get("name") or identity.get("display_name") or "迁移用户"
-            profile = ps.create_profile(
-                name, headline=identity.get("headline"),
-                phone=identity.get("phone"), email=identity.get("email"),
-            )
-            pid = profile.id
-
-            ev_id_map: dict[str, str] = {}
-            ev_index: dict[str, str] = v1p.get("evidence_index", {})
-            for old_ev_id, text in ev_index.items():
-                if old_ev_id.startswith("_"):  # _source_files 等是元数据键，不是证据
-                    continue
-                ev = ps.add_evidence(
-                    pid, str(text), source_kind=EvidenceSourceKind.PASTE,
-                    normalized_fact=str(text)[:200], user_confirmed=True,
-                    fact_type=_infer_fact_type(str(text)),
-                )
-                ev_id_map[old_ev_id] = ev.id
-            report["profile"] = {
-                "id": pid, "name": name,
-                "evidence_migrated": len(ev_id_map),
-            }
-
-            for e in v1p.get("education", []):
-                school = e.get("school", "")
-                gpa_val, gpa_note = _parse_gpa(e.get("gpa"))
-                edu_ev = [
-                    ev_id_map[old_id]
-                    for old_id, text in ev_index.items()
-                    if old_id in ev_id_map and school and school in str(text)
-                ]
-                ps.add_education(
-                    pid, school=school,
-                    degree=e.get("degree"), major=e.get("major"),
-                    start_date=_date(e.get("start")), end_date=_date(e.get("end")),
-                    gpa=gpa_val, gpa_note=gpa_note,
-                    evidence_ids=edu_ev,
-                )
-            for s in v1p.get("skills", []):
-                ps.add_skill(
-                    pid, s.get("name", ""),
-                    level=_LEVEL_MAP.get(str(s.get("level", "")), None),
-                    aliases=[], evidence_ids=[ev_id_map[x] for x in s.get("evidence", []) if x in ev_id_map],
-                )
-            ev_map_v1: dict[str, str] = v1p.get("experience_ev_map", {})
-            for x in v1p.get("experiences", []):
-                # v1 条目自带 name + highlights（正文亮点），v2 无专用列 → 合并进 description
-                desc_parts: list[str] = []
-                if x.get("name"):
-                    desc_parts.append(str(x["name"]))
-                for h in x.get("highlights", []) or []:
-                    desc_parts.append(str(h))
-                if x.get("description"):
-                    desc_parts.append(str(x["description"]))
-                old_ev_ids = list(x.get("evidence", []))
-                mapped = ev_map_v1.get(x.get("id"))
-                if mapped and mapped not in old_ev_ids:
-                    old_ev_ids.append(mapped)
-                ps.add_experience(
-                    pid, employer=x.get("employer", x.get("org", "")),
-                    title=x.get("title", x.get("role", "")),
-                    kind=x.get("kind", "internship" if x.get("is_internship") else "full_time"),
-                    start_date=_date(x.get("start")), end_date=_date(x.get("end")),
-                    description="\n".join(desc_parts) or None,
-                    tags=list(x.get("tags", [])),
-                    evidence_ids=[ev_id_map[t] for t in old_ev_ids if t in ev_id_map],
-                )
-            for a in v1p.get("awards", []) + v1p.get("honors", []):
-                if isinstance(a, dict):
-                    year = a.get("year")
-                    ps.add_award(
-                        pid, name=a.get("name", a.get("title", "")),
-                        issuer=a.get("issuer"), date=_date(a.get("date")) or (str(year) if year else None),
-                        level=a.get("level"), description=a.get("work"),
-                    )
-            prefs = v1p.get("preferences", {})
-            if prefs:
-                ps.create_preset(
-                    pid, "迁移的求职偏好（v1）",
-                    target_roles=list(prefs.get("target_roles", [])),
-                    target_cities=list(prefs.get("target_cities", [])),
-                    salary_min_k=prefs.get("salary_min_k"),
-                    remote_ok=bool(prefs.get("remote_ok", False)),
-                )
-                ps.activate_preset(pid, ps.list_presets(pid)[0].id)
-
-        # ---------- 岗位 ----------
-        if jobs_file.exists():
-            v1j = json.loads(jobs_file.read_text(encoding="utf-8"))
-            raw_jobs = []
-            rejected_ids: set[str] = set()
-            rejected_reasons: dict[str, str] = {}
-            for j in v1j.get("jobs", []):
-                old_id = str(j.get("id") or "")
-                raw = {
-                    "title": j.get("title"), "company": j.get("company"),
-                    "city": j.get("city"), "salary": j.get("salary"),
-                    "salary_min_k": j.get("salary_min_k"), "salary_max_k": j.get("salary_max_k"),
-                    "experience_required": j.get("experience_required"),
-                    "education_required": j.get("education_required"),
-                    "description": j.get("description"),
-                    "keywords": j.get("keywords") or [],
-                    "url": j.get("url"), "published_at": j.get("published_at"),
-                    "deadline": j.get("deadline"),
-                    "source_job_id": old_id or None,
-                }
-                if j.get("status") == "rejected":
-                    rejected_ids.add(old_id)
-                    rejected_reasons[old_id] = j.get("reject_reason") or "v1 过滤规则拒绝"
-                raw_jobs.append(raw)
-            js = JobService(con)
-            stats = js.ingest(raw_jobs, source_id="v1_migration")
-            # v1 拒绝的岗位按原状态标注（透明可查）
-            if rejected_ids:
-                from jobhater.db.connection import transaction
-
-                with transaction(con):
-                    for r in con.execute(
-                        "SELECT id, source_job_id FROM job_postings WHERE source_id='v1_migration'"
-                    ).fetchall():
-                        sid = r["source_job_id"]
-                        if sid in rejected_ids:
-                            con.execute(
-                                "UPDATE job_postings SET status='rejected', reject_reason=? WHERE id=?",
-                                (f"v1迁移保留：{rejected_reasons.get(sid, '')}", r["id"]),
-                            )
-            report["jobs"] = stats.model_dump()
-            report["jobs"]["v1_rejected_preserved"] = len(rejected_ids)
-
-        # ---------- 投递台账 ----------
-        if apps_file.exists():
-            v1a = json.loads(apps_file.read_text(encoding="utf-8"))
-            n_apps = len(v1a.get("applications", []))
-            n_black = len(v1a.get("blacklist", []))
-            report["notes"].append(
-                f"v1 投递记录 {n_apps} 条未迁移（v2 语义重建，请重新建立投递跟踪）；"
-                f"v1 blacklist {n_black} 条不迁移（'已投递拉黑公司'语义已废除，见 §15）"
-            )
+        _migrate_profile(ProfileService(con), old / "profile" / "profile.json", report)
+        _migrate_jobs(con, old / "jobs" / "jobs.json", report)
+        _migrate_apps_note(old / "applications.json", report)
         return report
     finally:
         con.close()
