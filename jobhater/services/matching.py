@@ -169,16 +169,19 @@ def _gate_education(job, profile_view: dict, out: list[GateOutcome]) -> None:
         _add(out, "education", True, "学历满足要求")
 
 
+def _city_hit(city: str, target_cities) -> bool:
+    """城市双向包含匹配（「北京」↔「北京市朝阳区」这类写法差异）。"""
+    return any(c and (c in city or city and city in c) for c in target_cities)
+
+
 def _gate_city(job, preset, gates_cfg: dict, out: list[GateOutcome]) -> None:
     """城市/远程（含「放行未知城市」偏好与远程偏好两道软通道）。"""
     if not preset.target_cities:
         return
     city = job.city or ""
-    remote = job.work_mode.value == "remote"
-    hit = any(c and (c in city or city and city in c) for c in preset.target_cities)
-    if hit:
+    if _city_hit(city, preset.target_cities):
         _add(out, "city", True, f"{city} 在目标城市 {preset.target_cities} 内")
-    elif remote and preset.remote_ok:
+    elif job.work_mode.value == "remote" and preset.remote_ok:
         _add(out, "city", True, "岗位支持远程，符合远程偏好")
     elif not city and gates_cfg.get("accept_unknown_city"):
         # 与「数据不足不是候选人的错」原则对齐（同 accept_incomplete_salary）：
@@ -404,20 +407,9 @@ def _experience_tags(profile_view: dict) -> set[str]:
     return tags
 
 
-def _dim_experience(job, job_text, profile_view, preset,
-                    hard_domain_cap, hard_hits, evidence) -> DimensionScore:
-    """experience_relevance：经历/项目标签与目标角色。"""
-    role_hits = [
-        role for role in preset.target_roles or []
-        if role.lower() in job_text or tp.title_similarity(role, job.title) >= 0.3
-    ]
-    tag_list = sorted(_experience_tags(profile_view))
-    tag_hits = [t for t in tag_list if t and t in job_text]
-    if not tag_list and not preset.target_roles:
-        return DimensionScore(
-            score=50, reasons=["画像无经历标签且偏好无目标角色，按中性分50"],
-            uncertainty="经历信号缺失",
-        )
+def _exp_score(tag_hits: list, tag_list: list, role_hits: list, hard_domain_cap,
+               hard_hits) -> tuple[int, list[str], str | None]:
+    """experience_relevance 的分数/依据/不确定性计算。"""
     denom = max(len(tag_list), 1)
     score = round(100 * len(tag_hits) / denom)
     score = max(score, 20)
@@ -435,6 +427,25 @@ def _dim_experience(job, job_text, profile_view, preset,
         score = min(score, 50)
         reasons.append(f"硬领域词 {hard_hits[:4]} 不属于画像领域，命中按巧合处理，封顶50")
         uncertainty = "疑似领域错位，建议人工复核"
+    return score, reasons, uncertainty
+
+
+def _dim_experience(job, job_text, profile_view, preset,
+                    hard_domain_cap, hard_hits, evidence) -> DimensionScore:
+    """experience_relevance：经历/项目标签与目标角色。"""
+    role_hits = [
+        role for role in preset.target_roles or []
+        if role.lower() in job_text or tp.title_similarity(role, job.title) >= 0.3
+    ]
+    tag_list = sorted(_experience_tags(profile_view))
+    tag_hits = [t for t in tag_list if t and t in job_text]
+    if not tag_list and not preset.target_roles:
+        return DimensionScore(
+            score=50, reasons=["画像无经历标签且偏好无目标角色，按中性分50"],
+            uncertainty="经历信号缺失",
+        )
+    score, reasons, uncertainty = _exp_score(tag_hits, tag_list, role_hits,
+                                             hard_domain_cap, hard_hits)
     evidence["tag_hits"] = tag_hits
     evidence["role_hits"] = role_hits
     return DimensionScore(score=score, reasons=reasons, uncertainty=uncertainty)
