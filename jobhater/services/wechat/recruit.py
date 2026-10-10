@@ -225,62 +225,41 @@ def extract_kind(text: str) -> str:
     return best if scores[best] > 0 else "unknown"
 
 
-def analyze(text: str, sender_name: str | None = None, talker_name: str | None = None) -> RecruitHit | None:
-    """识别一条（已聚合的）消息文本。返回 None 表示不是招聘信息。
+def _passes_entry_gate(text: str, title: str | None, intent_hits: list[str]) -> bool:
+    """入口门槛：意图词命中，或「岗位词 + 结构化字段（薪资/学历/联系方式）」的社招式 JD。"""
+    if intent_hits or "招" in text:
+        return True
+    structured = bool(
+        LABEL_SALARY_RE.search(text) or EDU_RE.search(text)
+        or EMAIL_RE.search(text) or PHONE_RE.search(text)
+    )
+    return bool(title and structured)
 
-    ``sender_name``/``talker_name`` 参与公司名兜底抽取（群名片常含公司名）。
-    """
-    text = text.strip()
-    if not text or len(text) < 8:
-        return None
-    text = text[:_MAX_TEXT]
-    low = text.lower()
 
-    # ---- 负信号：求职者方向 ----
-    seeker_hits = _findall_words(text, SEEKER_WORDS)
-    # ---- 升学招生信号（推免/保研通知常携带届别+宣讲会词，是噪声主源之一）----
-    edu_adm_hits = _findall_words(text, EDU_ADMISSION_WORDS)
-    is_edu_admission = len(edu_adm_hits) >= 2 or any(w in text for w in EDU_ADMISSION_STRONG)
-    # ---- 意图信号 ----
-    intent_hits = _findall_words(low, INTENT_STRONG)
-    # ---- 字段抽取 ----
-    company, company_src = extract_company(text, sender_name or talker_name)
-    title, title_src = extract_title(text)
-    # 入口门槛：意图词命中，或「岗位词 + 结构化字段（薪资/学历/联系方式）」的社招式 JD
-    structured = bool(LABEL_SALARY_RE.search(text) or EDU_RE.search(text) or EMAIL_RE.search(text) or PHONE_RE.search(text))
-    if not intent_hits and "招" not in text:
-        if not (title and structured):
-            return None
-    cities = [c for c in CITY_WORDS if c in low]
-    cohort, fresh = extract_cohort(text)
-    kind = extract_kind(text)
-    edu = EDU_RE.search(text)
-    salary_m = LABEL_SALARY_RE.search(text)
-    deadline_m = DEADLINE_RE.search(text)
-    email = EMAIL_RE.search(text)
-    url = URL_RE.search(text)
-    phone = PHONE_RE.search(text)
-    ref_code = REFERRAL_CODE_RE.search(text)
-
-    hit = RecruitHit()
-    hit.company = company
-    hit.title = title
-    hit.cities = cities[:5]
-    hit.education = edu.group(1) if edu else None
-    hit.cohort = cohort
-    hit.kind = kind
-    hit.deadline = deadline_m.group(1) if deadline_m else None
-    hit.salary = salary_m.group(1).strip() if salary_m else None
+def _apply_method_of(email, url, phone, ref_code) -> str | None:
+    """投递方式（按邮箱/链接/电话/内推码优先级取一）。"""
     if email:
-        hit.apply_method = f"邮箱 {email.group(0)}"
-    elif url:
-        hit.apply_method = f"链接 {url.group(0)[:80]}"
-    elif phone:
-        hit.apply_method = f"电话 {phone.group(1)}"
-    elif ref_code:
-        hit.apply_method = f"内推码 {ref_code.group(1)}"
+        return f"邮箱 {email.group(0)}"
+    if url:
+        return f"链接 {url.group(0)[:80]}"
+    if phone:
+        return f"电话 {phone.group(1)}"
+    if ref_code:
+        return f"内推码 {ref_code.group(1)}"
+    return None
 
-    # ---- 置信度：透明加权 ----
+
+def _structure_bonus(text: str) -> bool:
+    """结构性加分：多行多字段（真实 JD 的形态：职责/要求分条）。"""
+    return bool(
+        re.search(r"(?:职责|要求|任职|职位|福利|待遇|描述)[^\n]*\n", text)
+        and text.count("\n") >= 4
+    )
+
+
+def _positive_score(hit, text, intent_hits, company, company_src, title, title_src,
+                    cohort, fresh, kind, cities) -> tuple[float, list[str]]:
+    """置信度正向加权（透明可审计：每一分都有证据行）。"""
     score = 0.0
     ev: list[str] = []
     if intent_hits:
@@ -316,23 +295,78 @@ def analyze(text: str, sender_name: str | None = None, talker_name: str | None =
     if hit.deadline:
         score += 0.04
         ev.append(f"截止={hit.deadline}")
-    # 结构性加分：多行多字段（真实 JD 的形态：职责/要求分条）
-    if re.search(r"(?:职责|要求|任职|职位|福利|待遇|描述)[^\n]*\n", text) and text.count("\n") >= 4:
+    if _structure_bonus(text):
         score += 0.08
         ev.append("JD 分段结构")
+    return score, ev
 
+
+def _apply_penalties(hit, score: float, ev: list[str], seeker_hits, is_edu_admission,
+                     edu_adm_hits) -> tuple[float, list[str]]:
+    """负信号压分（求职者提问方向 / 升学招生通知）。"""
     # ---- 负信号压分（求职者提问方向） ----
     if seeker_hits:
         hit.is_recruiter_side = False
         penalty = 0.30 if len(seeker_hits) >= 2 else 0.18
         score -= penalty
         ev.append(f"⚠求职者方向词×{len(seeker_hits)}（{'、'.join(seeker_hits[:2])}）-{penalty}")
-
     # ---- 升学招生压分（推免/保研通知不是就业岗位；保留雷达可见性，压到岗位库导入线以下）----
     if is_edu_admission:
         hit.kind = "edu"
         score *= 0.45
         ev.append(f"⚠升学招生信号×{len(edu_adm_hits)}（{'、'.join(edu_adm_hits[:3])}）-压分55%")
+    return score, ev
+
+
+def analyze(text: str, sender_name: str | None = None, talker_name: str | None = None) -> RecruitHit | None:
+    """识别一条（已聚合的）消息文本。返回 None 表示不是招聘信息。
+
+    ``sender_name``/``talker_name`` 参与公司名兜底抽取（群名片常含公司名）。
+    """
+    text = text.strip()
+    if not text or len(text) < 8:
+        return None
+    text = text[:_MAX_TEXT]
+    low = text.lower()
+
+    # ---- 负信号：求职者方向 ----
+    seeker_hits = _findall_words(text, SEEKER_WORDS)
+    # ---- 升学招生信号（推免/保研通知常携带届别+宣讲会词，是噪声主源之一）----
+    edu_adm_hits = _findall_words(text, EDU_ADMISSION_WORDS)
+    is_edu_admission = len(edu_adm_hits) >= 2 or any(w in text for w in EDU_ADMISSION_STRONG)
+    # ---- 意图信号 ----
+    intent_hits = _findall_words(low, INTENT_STRONG)
+    # ---- 字段抽取 ----
+    company, company_src = extract_company(text, sender_name or talker_name)
+    title, title_src = extract_title(text)
+    if not _passes_entry_gate(text, title, intent_hits):
+        return None
+    cities = [c for c in CITY_WORDS if c in low]
+    cohort, fresh = extract_cohort(text)
+    kind = extract_kind(text)
+    edu = EDU_RE.search(text)
+    salary_m = LABEL_SALARY_RE.search(text)
+    deadline_m = DEADLINE_RE.search(text)
+
+    hit = RecruitHit()
+    hit.company = company
+    hit.title = title
+    hit.cities = cities[:5]
+    hit.education = edu.group(1) if edu else None
+    hit.cohort = cohort
+    hit.kind = kind
+    hit.deadline = deadline_m.group(1) if deadline_m else None
+    hit.salary = salary_m.group(1).strip() if salary_m else None
+    hit.apply_method = _apply_method_of(
+        EMAIL_RE.search(text), URL_RE.search(text),
+        PHONE_RE.search(text), REFERRAL_CODE_RE.search(text),
+    )
+
+    score, ev = _positive_score(
+        hit, text, intent_hits, company, company_src, title, title_src,
+        cohort, fresh, kind, cities,
+    )
+    score, ev = _apply_penalties(hit, score, ev, seeker_hits, is_edu_admission, edu_adm_hits)
 
     hit.confidence = max(0.0, min(1.0, score))
     hit.evidence = ev
