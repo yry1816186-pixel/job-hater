@@ -20,6 +20,10 @@ from urllib.parse import urlsplit
 _DNS_TTL = 300.0
 _dns_cache: dict[str, tuple[float, list[ipaddress.IPv4Address | ipaddress.IPv6Address]]] = {}
 
+# IPv6 Unique Local Address 段 (fc00::/7)。标准库的 IPv6Address 没有 is_unique_local，
+# is_private 虽覆盖 ULA，但显式判定可避免依赖 CPython 版本间的行为差异。
+_ULA_V6 = ipaddress.ip_network("fc00::/7")
+
 
 def _ips_of_host(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     try:
@@ -55,7 +59,7 @@ def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
-        or (isinstance(ip, ipaddress.IPv6Address) and (ip.is_site_local or ip.is_unique_local))
+        or (isinstance(ip, ipaddress.IPv6Address) and (ip.is_site_local or ip in _ULA_V6))
     )
 
 
